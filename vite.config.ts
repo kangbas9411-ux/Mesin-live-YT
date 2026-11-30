@@ -26,11 +26,25 @@ export default defineConfig(() => {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
           if (fs.existsSync(distDir)) {
-            fs.rmSync(path.join(distDir, '_redirects'), {force: true});
+            const stack = [distDir];
+            while (stack.length > 0) {
+              const current = stack.pop()!;
+              for (const entry of fs.readdirSync(current, {withFileTypes: true})) {
+                const fullPath = path.join(current, entry.name);
+                if (entry.isDirectory()) {
+                  stack.push(fullPath);
+                } else if (entry.name === '_redirects') {
+                  fs.rmSync(fullPath, {force: true});
+                }
+              }
+            }
           }
         },
       },
     ],
+    build: {
+      emptyOutDir: true,
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
