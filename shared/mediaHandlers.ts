@@ -61,6 +61,7 @@ export function extractDriveFileId(rawInput: string): string | null {
     if (
       host !== 'drive.google.com' &&
       host !== 'docs.google.com' &&
+      host !== 'drive.usercontent.google.com' &&
       !host.endsWith('.drive.google.com')
     ) {
       return null;
@@ -89,6 +90,10 @@ export function buildDriveUrls(fileId: string) {
     directDownloadUrl: `https://drive.google.com/uc?export=download&id=${safeId}`,
     openUrl: `https://drive.google.com/file/d/${safeId}/view`,
   };
+}
+
+export function isValidStreamKey(streamKey: string): boolean {
+  return /^[a-zA-Z0-9._-]{4,200}$/.test(streamKey.trim());
 }
 
 export async function inspectGoogleDriveFile(
@@ -140,21 +145,22 @@ export async function inspectGoogleDriveFile(
     });
 
     const html = await res.text();
-    const requiresLogin =
-      res.url.includes('accounts.google.com') ||
-      html.includes('accounts.google.com/ServiceLogin');
-
     const ogTitleMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
     const titleTagMatch = html.match(/<title>([^<]+)<\/title>/i);
+    const rawTitle = titleTagMatch?.[1] ? decodeBasicEntities(titleTagMatch[1]).trim() : '';
+
+    const requiresLogin =
+      res.url.includes('accounts.google.com') ||
+      /sign[\s-]?in|you need access|request access|access denied/i.test(rawTitle);
 
     let extractedName = `File Google Drive (${fileId.slice(0, 8)})`;
     if (ogTitleMatch?.[1]) {
       extractedName = decodeBasicEntities(ogTitleMatch[1]).trim();
-    } else if (titleTagMatch?.[1]) {
-      const cleaned = decodeBasicEntities(titleTagMatch[1])
+    } else if (rawTitle) {
+      const cleaned = rawTitle
         .replace(/\s*-\s*Google Drive\s*$/i, '')
         .trim();
-      if (cleaned && !cleaned.toLowerCase().includes('sign in')) {
+      if (cleaned && !/sign[\s-]?in|access denied/i.test(cleaned)) {
         extractedName = cleaned;
       }
     }

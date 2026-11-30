@@ -223,7 +223,11 @@ export default function App() {
         if (nextTrial >= appConfig.trialSecondsLimit) {
           // Stop live completely at 2 minutes
           window.clearInterval(timer);
-          fetch('/api/stream/stop', { method: 'POST' }).catch(() => {});
+          fetch('/api/stream/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: firebaseUser.uid }),
+          }).catch(() => {});
           setIsLive(false);
           setStatusCode('BERHENTI');
           setStatusDetail(
@@ -286,7 +290,11 @@ export default function App() {
 
   const handleSignOut = async () => {
     if (isLive) {
-      fetch('/api/stream/stop', { method: 'POST' }).catch(() => {});
+      fetch('/api/stream/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: firebaseUser?.uid || 'default' }),
+      }).catch(() => {});
       setIsLive(false);
     }
     await signOut(auth);
@@ -359,7 +367,11 @@ export default function App() {
       const res = await fetch('/api/stream/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ driveUrl, streamKey }),
+        body: JSON.stringify({
+          driveUrl,
+          streamKey,
+          sessionId: firebaseUser?.uid || 'default',
+        }),
       });
       const data = await res.json();
 
@@ -386,7 +398,11 @@ export default function App() {
   const handleStopLive = async () => {
     setStoppingLive(true);
     try {
-      const res = await fetch('/api/stream/stop', { method: 'POST' });
+      const res = await fetch('/api/stream/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: firebaseUser?.uid || 'default' }),
+      });
       const data = await res.json();
       setIsLive(false);
       setStatusCode('BERHENTI');
