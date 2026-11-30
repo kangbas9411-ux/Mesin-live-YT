@@ -1,0 +1,234 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'kangbas9411@gmail.com' ||
+        request.auth.token.email == 'tomyabdy@gmail.com'
+      );
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll([
+        'monthlyPriceIdr',
+        'trialSecondsLimit',
+        'qrisMerchantName',
+        'qrisMerchantSubtitle',
+        'qrisImageUrl',
+        'adminWhatsapp',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'monthlyPriceIdr',
+        'trialSecondsLimit',
+        'qrisMerchantName',
+        'qrisMerchantSubtitle',
+        'qrisImageUrl',
+        'adminWhatsapp',
+        'updatedAt'
+      ])
+      && data.monthlyPriceIdr is number && data.monthlyPriceIdr >= 1000 && data.monthlyPriceIdr <= 10000000
+      && data.trialSecondsLimit is number && data.trialSecondsLimit >= 30 && data.trialSecondsLimit <= 3600
+      && data.qrisMerchantName is string && data.qrisMerchantName.size() >= 1 && data.qrisMerchantName.size() <= 80
+      && data.qrisMerchantSubtitle is string && data.qrisMerchantSubtitle.size() >= 1 && data.qrisMerchantSubtitle.size() <= 120
+      && data.qrisImageUrl is string && data.qrisImageUrl.size() >= 1 && data.qrisImageUrl.size() <= 500
+      && data.adminWhatsapp is string && data.adminWhatsapp.size() <= 40
+      && data.updatedAt == request.time;
+    }
+
+    function isValidUserSchema(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'email',
+        'displayName',
+        'trialSecondsUsed',
+        'trialExhausted',
+        'subscriptionStatus',
+        'subscriptionExpiresAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'email',
+        'displayName',
+        'trialSecondsUsed',
+        'trialExhausted',
+        'subscriptionStatus',
+        'subscriptionExpiresAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.uid) && data.uid == userId
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+      && data.trialSecondsUsed is number && data.trialSecondsUsed >= 0 && data.trialSecondsUsed <= 3600
+      && data.trialExhausted is bool
+      && data.subscriptionStatus in ['trial', 'pending_payment', 'active', 'expired']
+      && data.subscriptionExpiresAt is number && data.subscriptionExpiresAt >= 0;
+    }
+
+    function isValidUserCreate(userId) {
+      let data = incoming();
+      return isValidUserSchema(data, userId)
+        && data.uid == request.auth.uid
+        && data.email == request.auth.token.email
+        && data.trialSecondsUsed == 0
+        && data.trialExhausted == false
+        && data.subscriptionStatus == 'trial'
+        && data.subscriptionExpiresAt == 0
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserSelfUpdate() {
+      let data = incoming();
+      let old = existing();
+      return data.createdAt == old.createdAt
+        && data.updatedAt == request.time
+        && data.uid == old.uid
+        && data.email == old.email
+        && data.subscriptionExpiresAt == old.subscriptionExpiresAt
+        && incoming().diff(old).affectedKeys().hasOnly([
+          'trialSecondsUsed',
+          'trialExhausted',
+          'subscriptionStatus',
+          'updatedAt'
+        ])
+        && data.trialSecondsUsed >= old.trialSecondsUsed
+        && data.trialSecondsUsed <= 3600
+        && (!old.trialExhausted || data.trialExhausted == true)
+        && data.subscriptionStatus in ['trial', 'pending_payment']
+        && old.subscriptionStatus != 'active';
+    }
+
+    function isValidUserAdminUpdate() {
+      let data = incoming();
+      let old = existing();
+      return data.createdAt == old.createdAt
+        && data.updatedAt == request.time
+        && data.uid == old.uid
+        && incoming().diff(old).affectedKeys().hasOnly([
+          'trialSecondsUsed',
+          'trialExhausted',
+          'subscriptionStatus',
+          'subscriptionExpiresAt',
+          'updatedAt'
+        ]);
+    }
+
+    function isValidPaymentRequestSchema(data, requestId) {
+      return data.keys().hasAll([
+        'id',
+        'uid',
+        'email',
+        'displayName',
+        'amountIdr',
+        'senderName',
+        'note',
+        'status',
+        'reviewedBy',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'uid',
+        'email',
+        'displayName',
+        'amountIdr',
+        'senderName',
+        'note',
+        'status',
+        'reviewedBy',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.id) && data.id == requestId
+      && isValidId(data.uid)
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+      && data.amountIdr is number && data.amountIdr >= 20000 && data.amountIdr <= 10000000
+      && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
+      && data.note is string && data.note.size() <= 300
+      && data.status in ['pending', 'approved', 'rejected']
+      && data.reviewedBy is string && data.reviewedBy.size() <= 200;
+    }
+
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+    }
+
+    match /appConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'settings' && isSignedIn();
+      allow create: if isAdmin() && isValidId(configId) && configId == 'settings' && isValidAppConfig(incoming());
+      allow update: if isAdmin() && isValidId(configId) && configId == 'settings' && isValidAppConfig(incoming());
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedEmail() && isValidId(userId) && isOwner(userId) && isValidUserCreate(userId);
+      allow update: if isVerifiedEmail()
+        && isValidId(userId)
+        && isValidUserSchema(incoming(), userId)
+        && (
+          (isAdmin() && isValidUserAdminUpdate()) ||
+          (isOwner(userId) && isValidUserSelfUpdate())
+        );
+    }
+
+    match /paymentRequests/{requestId} {
+      allow get: if isValidId(requestId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isVerifiedEmail()
+        && isValidId(requestId)
+        && isValidPaymentRequestSchema(incoming(), requestId)
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().status == 'pending'
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(requestId)
+        && isValidPaymentRequestSchema(incoming(), requestId)
+        && existing().status == 'pending'
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+  }
+}

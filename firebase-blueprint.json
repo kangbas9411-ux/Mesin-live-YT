@@ -1,0 +1,215 @@
+{
+  "entities": {
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global pricing, trial limit, and QRIS merchant configuration managed by admins.",
+      "type": "object",
+      "properties": {
+        "monthlyPriceIdr": {
+          "type": "number",
+          "description": "Monthly subscription price in IDR (default 20000)."
+        },
+        "trialSecondsLimit": {
+          "type": "number",
+          "description": "Trial live streaming duration in seconds (default 120)."
+        },
+        "qrisMerchantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Merchant name shown on the QRIS paywall."
+        },
+        "qrisMerchantSubtitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Merchant subtitle or identifier shown on the QRIS paywall."
+        },
+        "qrisImageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Path or HTTPS URL for the QRIS image."
+        },
+        "adminWhatsapp": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Optional WhatsApp number for payment confirmation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when config was last updated."
+        }
+      },
+      "required": [
+        "monthlyPriceIdr",
+        "trialSecondsLimit",
+        "qrisMerchantName",
+        "qrisMerchantSubtitle",
+        "qrisImageUrl",
+        "adminWhatsapp",
+        "updatedAt"
+      ]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "User subscription and trial usage tracking record.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified email address of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the user."
+        },
+        "trialSecondsUsed": {
+          "type": "number",
+          "description": "Total trial seconds used by this user (0 to 120)."
+        },
+        "trialExhausted": {
+          "type": "boolean",
+          "description": "True once the 2-minute trial has expired."
+        },
+        "subscriptionStatus": {
+          "type": "string",
+          "enum": ["trial", "pending_payment", "active", "expired"],
+          "description": "Current subscription access state."
+        },
+        "subscriptionExpiresAt": {
+          "type": "number",
+          "description": "Epoch milliseconds until monthly access expires (0 if inactive)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of account creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "trialSecondsUsed",
+        "trialExhausted",
+        "subscriptionStatus",
+        "subscriptionExpiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PaymentRequest": {
+      "title": "PaymentRequest",
+      "description": "QRIS monthly payment confirmation submitted by a user for admin approval.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique payment request ID."
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner UID submitting payment confirmation."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Submitter email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Submitter display name."
+        },
+        "amountIdr": {
+          "type": "number",
+          "description": "Payment amount in IDR (20000)."
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Sender wallet/account name."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional transfer reference or WhatsApp contact."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Review state of the payment confirmation."
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Admin email who reviewed the request, empty while pending."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of submission."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last review."
+        }
+      },
+      "required": [
+        "id",
+        "uid",
+        "email",
+        "displayName",
+        "amountIdr",
+        "senderName",
+        "note",
+        "status",
+        "reviewedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Global application settings document (/appConfig/settings) managed only by the 2 verified admins."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Per-user trial timer and monthly subscription status."
+    },
+    "/paymentRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PaymentRequest" },
+      "description": "QRIS payment confirmation submissions awaiting admin approval."
+    }
+  }
+}

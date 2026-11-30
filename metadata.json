@@ -1,0 +1,6 @@
+{
+  "name": "AMAN LIVE YOUTUBE",
+  "description": "Aplikasi pemutar siaran langsung YouTube yang aman, bebas gangguan, dengan pengatur waktu tonton dan kunci pengaman.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
