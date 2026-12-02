@@ -476,8 +476,8 @@ export default function App() {
         </header>
 
         <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
-          <section className="w-full max-w-md bg-[#161F30] border border-slate-800 rounded-2xl p-6 sm:p-7 space-y-5 text-center">
-            <div className="w-12 h-12 rounded-2xl bg-[#0F172A] border border-slate-700 flex items-center justify-center mx-auto">
+          <section className="w-full max-w-md bg-[#151E2E] border border-slate-700 rounded-2xl p-5 sm:p-6 space-y-4 text-center shadow-xl">
+            <div className="w-12 h-12 rounded-2xl bg-[#090F1C] border border-slate-600 flex items-center justify-center mx-auto">
               <Radio className="w-6 h-6 text-blue-400" />
             </div>
 
@@ -485,19 +485,19 @@ export default function App() {
               <h1 className="text-xl font-bold tracking-tight text-white">
                 Masuk ke AMAN LIVE STREAM
               </h1>
-              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
                 Silakan masuk dengan akun Google Anda terlebih dahulu untuk mengakses pratinjau Google Drive dan panel kontrol siaran YouTube.
               </p>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-[#0F172A] border border-slate-800 text-left text-xs text-slate-300 space-y-1.5">
+            <div className="p-3.5 rounded-xl bg-[#090F1C] border border-slate-700 text-left text-xs text-slate-200 space-y-1.5">
               <div>· Siarkan live dengan nyaman dan aman langsung dari Google Drive.</div>
               <div>· Cek pratinjau video lebih dulu sebelum menekan mulai live.</div>
               <div>· Stream Key tidak disimpan permanen demi keamanan akun Anda.</div>
             </div>
 
             {authError && (
-              <div className="p-3 rounded-xl bg-red-950/70 border border-red-700/60 text-xs text-red-300">
+              <div className="p-3 rounded-xl bg-[#4D111B] border border-[#E11D48] text-xs text-red-200">
                 {authError}
               </div>
             )}
@@ -528,9 +528,9 @@ export default function App() {
     : 'Siap Siaran';
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0B1120] text-slate-100">
-      {/* Top Bar: tanpa tombol Deploy di pojok kanan atas */}
-      <header className="sticky top-0 z-30 h-14 md:h-16 bg-[#111827]/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 lg:px-8">
+    <div className="min-h-screen flex flex-col bg-[#090E1A] text-white">
+      {/* Top Bar: solid tanpa tombol Deploy di pojok kanan atas */}
+      <header className="sticky top-0 z-30 h-14 bg-[#111927] border-b border-slate-700 px-4 sm:px-6 lg:px-8">
         <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-4">
           <a
             href="#panel"
@@ -548,7 +548,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveView(activeView === 'panel' ? 'admin' : 'panel')}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
                 {activeView === 'panel' ? 'Panel Admin' : 'Kembali ke Siaran'}
@@ -559,7 +559,7 @@ export default function App() {
               type="button"
               onClick={handleSignOut}
               aria-label="Keluar akun"
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Keluar</span>
@@ -569,7 +569,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <main className="flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 lg:px-8 py-4">
         {isAdmin && activeView === 'admin' ? (
           <AdminPanel
             adminEmail={firebaseUser.email || ''}
@@ -577,7 +577,7 @@ export default function App() {
             onNotify={notify}
           />
         ) : (
-          <div className="space-y-6">
+          <div className="space-y-4">
             <PreviewPanel
               driveResult={driveResult}
               testingLink={testingLink}
@@ -608,7 +608,7 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-800 bg-[#111827] px-4 sm:px-6 lg:px-8 py-4 text-xs text-slate-400 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+      <footer className="border-t border-slate-700 bg-[#111927] px-4 sm:px-6 lg:px-8 py-3 text-xs text-slate-300 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
         <span>AMAN LIVE YOUTUBE · {firebaseUser.email}</span>
         <span className="font-mono">v1.0</span>
       </footer>

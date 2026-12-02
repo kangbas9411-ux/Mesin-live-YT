@@ -86,19 +86,19 @@ export function QrisPaywallModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="paywall-title"
-      className="fixed inset-0 z-50 bg-[#050A14]/95 backdrop-blur-md overflow-y-auto flex items-center justify-center p-4 sm:p-6"
+      className="fixed inset-0 z-50 bg-[#050A14] overflow-y-auto flex items-center justify-center p-4 sm:p-5"
     >
-      <div className="w-full max-w-md bg-[#0E1A18] border border-emerald-500/40 rounded-2xl p-5 sm:p-6 space-y-5 shadow-2xl my-auto">
+      <div className="w-full max-w-md bg-[#0E1A18] border-2 border-emerald-500 rounded-2xl p-5 space-y-4 shadow-2xl my-auto">
         {/* Header tanpa tombol tutup / lewati */}
         <div className="text-center space-y-1.5">
-          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400">
+          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-400">
             <QrCode className="w-4 h-4" />
             <span>Aktivasi Akses Bulanan Diperlukan</span>
           </div>
           <h2 id="paywall-title" className="text-xl font-bold text-white tracking-tight">
             Bayar {formattedPrice} untuk Melanjutkan
           </h2>
-          <p className="text-xs text-slate-300 leading-relaxed">
+          <p className="text-xs text-slate-200 leading-relaxed">
             Sesi siaran telah berhenti. Silakan scan QRIS di bawah sebesar{' '}
             <span className="font-bold text-emerald-400 font-mono">{formattedPrice}</span> / bulan untuk melanjutkan siaran dengan nyaman dan aman tanpa batas.
           </p>
@@ -107,8 +107,8 @@ export function QrisPaywallModal({
         {/* Kartu QRIS */}
         <div className="bg-white rounded-2xl p-4 text-center space-y-2">
           <div className="text-sm font-bold text-slate-900">{config.qrisMerchantName}</div>
-          <div className="text-xs text-slate-500">{config.qrisMerchantSubtitle}</div>
-          <div className="mx-auto w-52 max-w-full rounded-xl overflow-hidden border border-slate-100 bg-white">
+          <div className="text-xs text-slate-600">{config.qrisMerchantSubtitle}</div>
+          <div className="mx-auto w-52 max-w-full rounded-xl overflow-hidden border border-slate-200 bg-white">
             <img
               src={config.qrisImageUrl}
               alt={`QRIS ${config.qrisMerchantName}`}
@@ -124,27 +124,27 @@ export function QrisPaywallModal({
         <button
           type="button"
           onClick={handleDownloadQris}
-          className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-slate-100 bg-[#162623] hover:bg-[#1E332F] border border-emerald-500/30 rounded-xl transition-colors"
+          className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-bold text-white bg-[#172D28] hover:bg-[#1F3C35] border border-emerald-500 rounded-xl transition-colors"
         >
           <Download className="w-4 h-4" />
           Simpan QRIS
         </button>
 
         {isPending ? (
-          <div className="p-4 rounded-xl bg-emerald-950/60 border border-emerald-500/40 space-y-3">
+          <div className="p-4 rounded-xl bg-[#0D2620] border border-emerald-500 space-y-3">
             <div className="text-center space-y-1">
-              <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-300">
+              <div className="inline-flex items-center gap-1.5 text-sm font-bold text-emerald-300">
                 <Clock className="w-4 h-4" />
                 <span>Menunggu Verifikasi Admin</span>
               </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
+              <p className="text-xs text-slate-200 leading-relaxed">
                 Kirim pesan konfirmasi di bawah lewat WhatsApp ke{' '}
-                <span className="font-mono font-semibold text-white">{displayWa}</span> agar akun Anda segera diaktifkan.
+                <span className="font-mono font-bold text-white">{displayWa}</span> agar akun Anda segera diaktifkan.
               </p>
             </div>
 
             <div>
-              <label htmlFor="wa-message-box" className="block text-xs font-semibold text-slate-200">
+              <label htmlFor="wa-message-box" className="block text-xs font-bold text-white">
                 Kotak Pesan Konfirmasi WhatsApp
               </label>
               <textarea
@@ -152,7 +152,7 @@ export function QrisPaywallModal({
                 rows={4}
                 value={waMessage}
                 onChange={(e) => setWaMessage(e.target.value)}
-                className="mt-1.5 w-full px-3 py-2 text-xs bg-[#08100F] border border-slate-700 rounded-xl text-white focus:outline-none focus:border-emerald-500 leading-relaxed"
+                className="mt-1.5 w-full px-3 py-2 text-xs bg-[#060D0C] border border-slate-500 rounded-xl text-white caret-white focus:outline-none focus:border-emerald-400 leading-relaxed"
               />
             </div>
 
@@ -169,7 +169,7 @@ export function QrisPaywallModal({
         ) : (
           <form onSubmit={handleSubmit} className="space-y-3 pt-1">
             <div>
-              <label htmlFor="pay-sender" className="block text-xs font-semibold text-slate-200">
+              <label htmlFor="pay-sender" className="block text-xs font-bold text-white">
                 Nama Pengirim (E-Wallet / Rekening)
               </label>
               <input
@@ -179,12 +179,12 @@ export function QrisPaywallModal({
                 onChange={(e) => setSenderName(e.target.value)}
                 maxLength={100}
                 placeholder="Nama akun yang mentransfer"
-                className="mt-1 w-full min-h-[44px] px-3.5 py-2 text-xs bg-[#08100F] border border-slate-700 rounded-xl text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                className="mt-1 w-full min-h-[44px] px-3.5 py-2 text-xs bg-[#060D0C] border border-slate-500 rounded-xl text-white caret-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-400"
               />
             </div>
 
             <div>
-              <label htmlFor="pay-note" className="block text-xs font-semibold text-slate-200">
+              <label htmlFor="pay-note" className="block text-xs font-bold text-white">
                 No. WhatsApp / Catatan Referensi (Opsional)
               </label>
               <input
@@ -194,7 +194,7 @@ export function QrisPaywallModal({
                 onChange={(e) => setNote(e.target.value)}
                 maxLength={300}
                 placeholder="Contoh: 0812xxxx / ShopeePay"
-                className="mt-1 w-full min-h-[44px] px-3.5 py-2 text-xs bg-[#08100F] border border-slate-700 rounded-xl text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                className="mt-1 w-full min-h-[44px] px-3.5 py-2 text-xs bg-[#060D0C] border border-slate-500 rounded-xl text-white caret-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-400"
               />
             </div>
 

@@ -67,43 +67,43 @@ export function ControlPanel({
       : 'text-white';
 
   return (
-    <section className="bg-[#161F30] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+    <section className="bg-[#151E2E] border border-slate-700 rounded-2xl p-4 sm:p-5 space-y-4 shadow-lg">
       {/* Peringatan Penting Google Drive */}
-      <div className="bg-[#45121B]/90 border border-red-500/80 rounded-xl p-4 text-center space-y-1.5">
-        <div className="inline-flex items-center justify-center gap-2 text-sm font-bold text-red-400">
+      <div className="bg-[#4D111B] border-2 border-[#E11D48] rounded-xl p-3.5 text-center space-y-1">
+        <div className="inline-flex items-center justify-center gap-2 text-sm font-bold text-[#FF6B7A]">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
           <span>PENTING! WAJIB DIPERHATIKAN</span>
         </div>
-        <p className="text-xs sm:text-sm font-semibold text-red-300 leading-snug">
+        <p className="text-xs sm:text-sm font-bold text-[#FF99A4] leading-snug">
           LINK GOOGLE DRIVE HARUS DIATUR MENJADI:
           <br />
           SIAPA SAJA YANG MEMILIKI LINK – PELIHAT (VIEWER)
         </p>
-        <p className="text-xs text-red-200/90 leading-relaxed">
+        <p className="text-xs text-[#FFD4D8] leading-relaxed">
           Jika tidak, video tidak dapat diakses dan siaran bisa gagal.
         </p>
       </div>
 
       {/* Header Panel */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
-            <Radio className="w-6 h-6 text-slate-200 shrink-0" />
-            <h1 className="text-xl font-bold tracking-tight text-white">AMAN LIVE STREAM</h1>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
+            <Radio className="w-5 h-5 text-white shrink-0" />
+            <h1 className="text-lg sm:text-xl font-bold tracking-tight text-white">AMAN LIVE STREAM</h1>
           </div>
-          <p className="text-xs text-slate-400">Panel kontrol siaran YouTube</p>
+          <p className="text-xs text-slate-300">Panel kontrol siaran YouTube</p>
         </div>
 
-        <div className="text-xs text-slate-300 font-medium">
+        <div className="text-xs text-slate-200 font-semibold">
           <span>{accessLabel}</span>
         </div>
       </div>
 
       {/* URL Video Google Drive */}
-      <div className="space-y-2.5">
+      <div className="space-y-2">
         <label
           htmlFor="drive-url-input"
-          className="block text-xs font-semibold tracking-wide text-slate-200"
+          className="block text-xs font-bold tracking-wide text-white"
         >
           URL VIDEO GOOGLE DRIVE
         </label>
@@ -114,14 +114,14 @@ export function ControlPanel({
           onChange={(e) => onChangeDriveUrl(e.target.value)}
           disabled={isLive}
           placeholder="Tempel tautan Google Drive"
-          className="w-full min-h-[46px] px-3.5 py-2.5 text-sm font-mono bg-[#0F172A] border border-slate-700 rounded-xl text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 disabled:opacity-60"
+          className="w-full min-h-[46px] px-3.5 py-2.5 text-sm font-mono bg-[#090F1C] border border-slate-500 rounded-xl text-white caret-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-500/35 disabled:bg-[#0D1526] disabled:text-white"
         />
 
         <button
           type="button"
           onClick={onTestLink}
           disabled={testingLink || !driveUrl.trim()}
-          className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#3B76B8] hover:bg-[#4A88CC] disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+          className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-[#3B76B8] hover:bg-[#4A88CC] disabled:bg-[#2F5D91] disabled:text-slate-100 disabled:cursor-not-allowed rounded-xl transition-colors"
         >
           {testingLink ? (
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -136,7 +136,7 @@ export function ControlPanel({
       <div className="space-y-2">
         <label
           htmlFor="yt-stream-key"
-          className="block text-xs font-semibold tracking-wide text-slate-200"
+          className="block text-xs font-bold tracking-wide text-white"
         >
           YOUTUBE STREAM KEY
         </label>
@@ -149,13 +149,13 @@ export function ControlPanel({
             disabled={isLive}
             autoComplete="off"
             placeholder="Masukkan Stream Key YouTube"
-            className="flex-1 min-w-0 min-h-[46px] px-3.5 py-2.5 text-sm font-mono bg-[#0F172A] border border-slate-700 rounded-xl text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 disabled:opacity-60"
+            className="flex-1 min-w-0 min-h-[46px] px-3.5 py-2.5 text-sm font-mono bg-[#090F1C] border border-slate-500 rounded-xl text-white caret-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-500/35 disabled:bg-[#0D1526] disabled:text-white"
           />
           <button
             type="button"
             onClick={() => setShowKey((prev) => !prev)}
             aria-label={showKey ? 'Sembunyikan Stream Key' : 'Tampilkan Stream Key'}
-            className="min-w-[48px] min-h-[46px] inline-flex items-center justify-center bg-[#334155] hover:bg-[#475569] text-slate-100 rounded-xl transition-colors shrink-0"
+            className="min-w-[48px] min-h-[46px] inline-flex items-center justify-center bg-[#3B495E] hover:bg-[#4B5C75] text-white border border-slate-500 rounded-xl transition-colors shrink-0"
           >
             {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
           </button>
@@ -163,12 +163,12 @@ export function ControlPanel({
       </div>
 
       {/* Tombol Mulai Live & Stop */}
-      <div className="grid grid-cols-2 gap-3 pt-1">
+      <div className="grid grid-cols-2 gap-3">
         <button
           type="button"
           onClick={onStartLive}
           disabled={isLive || startingLive || !driveUrl.trim() || !streamKey.trim()}
-          className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#169B56] hover:bg-[#1BB163] disabled:opacity-45 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
+          className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-[#169B56] hover:bg-[#1BB163] disabled:bg-[#157543] disabled:text-emerald-50 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
         >
           {startingLive ? (
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -182,7 +182,7 @@ export function ControlPanel({
           type="button"
           onClick={onStopLive}
           disabled={!isLive || stoppingLive}
-          className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#C83737] hover:bg-[#DC4343] disabled:opacity-45 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
+          className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-[#C83737] hover:bg-[#DC4343] disabled:bg-[#8E2B2B] disabled:text-red-50 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
         >
           {stoppingLive ? (
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -194,24 +194,24 @@ export function ControlPanel({
       </div>
 
       {/* Status Box */}
-      <div className="space-y-2.5">
-        <div className="bg-[#0F172A] border border-slate-800 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
-          <div className="text-sm text-slate-300 min-w-0">
+      <div className="space-y-2">
+        <div className="bg-[#090F1C] border border-slate-600 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+          <div className="text-sm text-slate-200 min-w-0">
             <span>Status: </span>
             <span className={`font-bold ${statusColorClass}`}>{statusCode}</span>
           </div>
           {isLive && (
-            <span className="font-mono tabular-nums text-xs font-semibold text-emerald-400 shrink-0">
+            <span className="font-mono tabular-nums text-xs font-bold text-emerald-400 shrink-0">
               {formatDuration(elapsedSeconds)}
             </span>
           )}
         </div>
 
         {statusDetail && (
-          <p className="text-xs text-slate-400 leading-relaxed">{statusDetail}</p>
+          <p className="text-xs text-slate-200 leading-relaxed">{statusDetail}</p>
         )}
 
-        <p className="text-xs font-medium text-emerald-400">
+        <p className="text-xs font-semibold text-emerald-400">
           Stream Key tidak disimpan permanen.
         </p>
       </div>

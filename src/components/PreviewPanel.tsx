@@ -27,12 +27,12 @@ export function PreviewPanel({
   const [reloadNonce, setReloadNonce] = useState(0);
 
   return (
-    <section className="bg-[#161F30] border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
+    <section className="bg-[#151E2E] border border-slate-700 rounded-2xl overflow-hidden flex flex-col shadow-lg">
       {/* Header Pratinjau */}
-      <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-4">
+      <div className="px-4 py-3 border-b border-slate-700 flex items-center justify-between gap-4 bg-[#182235]">
         <div className="min-w-0">
           <h2 className="text-sm font-bold text-white">Pratinjau Video Google Drive</h2>
-          <p className="text-xs text-slate-400 truncate mt-0.5">
+          <p className="text-xs text-slate-300 truncate mt-0.5">
             {driveResult
               ? `${driveResult.name} · ${driveResult.mimeType}`
               : 'Tempel tautan Google Drive di bawah lalu tekan TES LINK VIDEO'}
@@ -44,7 +44,7 @@ export function PreviewPanel({
             type="button"
             onClick={() => setReloadNonce((n) => n + 1)}
             aria-label="Muat ulang pratinjau"
-            className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center px-3 py-1.5 text-xs font-medium bg-[#0F172A] border border-slate-700 text-slate-200 rounded-lg hover:bg-slate-800 transition-colors shrink-0"
+            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center px-3 py-1.5 text-xs font-medium bg-[#090F1C] border border-slate-600 text-white rounded-lg hover:bg-slate-800 transition-colors shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -52,20 +52,20 @@ export function PreviewPanel({
       </div>
 
       {/* 16:9 Preview Viewport */}
-      <div className="relative aspect-video max-h-[440px] w-full bg-[#0B1120]">
+      <div className="relative aspect-video max-h-[380px] w-full bg-[#090F1C]">
         {testingLink ? (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
-            <div className="w-9 h-9 rounded-full border-2 border-blue-500 border-t-transparent animate-spin mb-3" />
-            <p className="text-sm font-semibold text-white">Memeriksa tautan Google Drive...</p>
-            <p className="mt-1 text-xs text-slate-400">
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center">
+            <div className="w-9 h-9 rounded-full border-2 border-blue-400 border-t-transparent animate-spin mb-3" />
+            <p className="text-sm font-bold text-white">Memeriksa tautan Google Drive...</p>
+            <p className="mt-1 text-xs text-slate-300">
               Mengambil nama file, tipe media, dan status izin Viewer.
             </p>
           </div>
         ) : errorMsg ? (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
-            <Film className="w-9 h-9 text-red-400 mb-2.5" />
-            <p className="text-sm font-semibold text-red-300">Tautan Belum Dapat Dipratinjau</p>
-            <p className="mt-1 text-xs text-slate-400 max-w-md leading-relaxed">{errorMsg}</p>
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center">
+            <Film className="w-9 h-9 text-red-400 mb-2" />
+            <p className="text-sm font-bold text-red-300">Tautan Belum Dapat Dipratinjau</p>
+            <p className="mt-1 text-xs text-slate-200 max-w-md leading-relaxed">{errorMsg}</p>
           </div>
         ) : driveResult ? (
           <iframe
@@ -78,14 +78,14 @@ export function PreviewPanel({
             allowFullScreen
           />
         ) : (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
-            <Film className="w-9 h-9 text-slate-500 mb-2.5" />
-            <p className="text-sm font-semibold text-slate-200">
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center">
+            <Film className="w-9 h-9 text-slate-300 mb-2" />
+            <p className="text-sm font-bold text-white">
               Belum Ada Pratinjau Video
             </p>
-            <p className="mt-1 text-xs text-slate-400 max-w-md leading-relaxed">
+            <p className="mt-1 text-xs text-slate-300 max-w-md leading-relaxed">
               Tempel URL video Google Drive pada panel kontrol lalu tekan{' '}
-              <span className="font-semibold text-blue-400">TES LINK VIDEO</span> untuk memutar pratinjau langsung di sini.
+              <span className="font-bold text-blue-400">TES LINK VIDEO</span> untuk memutar pratinjau langsung di sini.
             </p>
           </div>
         )}
