@@ -7,7 +7,7 @@
       "properties": {
         "monthlyPriceIdr": {
           "type": "number",
-          "description": "Monthly subscription price in IDR (default 20000)."
+          "description": "Monthly subscription price in IDR (default 50000)."
         },
         "trialSecondsLimit": {
           "type": "number",
@@ -149,7 +149,7 @@
         },
         "amountIdr": {
           "type": "number",
-          "description": "Payment amount in IDR (20000)."
+          "description": "Payment amount in IDR (50000)."
         },
         "senderName": {
           "type": "string",

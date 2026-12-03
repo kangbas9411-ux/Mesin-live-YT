@@ -18,7 +18,7 @@ export interface AppConfigDoc {
 }
 
 export const DEFAULT_APP_CONFIG: AppConfigDoc = {
-  monthlyPriceIdr: 20000,
+  monthlyPriceIdr: 50000,
   trialSecondsLimit: 120,
   qrisMerchantName: 'LEMARI KANGBAS',
   qrisMerchantSubtitle: 'QRIS Nasional · admin@kangbas.my.id',

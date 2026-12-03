@@ -231,7 +231,9 @@ export default function App() {
           setIsLive(false);
           setStatusCode('BERHENTI');
           setStatusDetail(
-            'Sesi siaran telah berakhir. Aktifkan langganan bulanan Rp 20.000 untuk melanjutkan.'
+            `Sesi siaran telah berakhir. Aktifkan langganan bulanan Rp ${appConfig.monthlyPriceIdr.toLocaleString(
+              'id-ID'
+            )} untuk melanjutkan.`
           );
           void syncTrialProgress(appConfig.trialSecondsLimit, true);
         } else if (nextTrial % 10 === 0) {
@@ -247,6 +249,7 @@ export default function App() {
     firebaseUser,
     userDoc,
     appConfig.trialSecondsLimit,
+    appConfig.monthlyPriceIdr,
     syncTrialProgress,
   ]);
 

@@ -101,7 +101,7 @@ export function AdminPanel({ adminEmail, config, onNotify }: AdminPanelProps) {
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    const numericPrice = Math.max(1000, Number(priceIdr) || 20000);
+    const numericPrice = Math.max(1000, Number(priceIdr) || 50000);
     const numericTrial = Math.min(3600, Math.max(30, Number(trialSeconds) || 120));
 
     setSavingConfig(true);
