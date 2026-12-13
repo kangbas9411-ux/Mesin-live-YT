@@ -2,6 +2,7 @@
   "name": "mesin-live-yt",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-30",
+  "keep_vars": true,
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
