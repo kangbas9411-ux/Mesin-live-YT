@@ -46,6 +46,7 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [showOpenTabFallback, setShowOpenTabFallback] = useState(false);
 
   const [appConfig, setAppConfig] = useState<AppConfigDoc>(DEFAULT_APP_CONFIG);
   const [userDoc, setUserDoc] = useState<UserAccountDoc | null>(null);
@@ -271,11 +272,18 @@ export default function App() {
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
+    setShowOpenTabFallback(false);
     setSigningIn(true);
     const isMobile = /iPhone|iPad|iPod|Android|wv|WebView/i.test(navigator.userAgent);
+    let isInIframe = false;
+    try {
+      isInIframe = window.self !== window.top;
+    } catch {
+      isInIframe = true;
+    }
 
     try {
-      if (isMobile) {
+      if (isMobile && !isInIframe) {
         await signInWithRedirect(auth, googleProvider);
         return;
       }
@@ -286,6 +294,27 @@ export default function App() {
         typeof error === 'object' && error !== null && 'code' in error
           ? String((error as { code?: unknown }).code)
           : '';
+
+      if (isInIframe) {
+        if (
+          code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment'
+        ) {
+          setShowOpenTabFallback(true);
+          setAuthError(
+            'Browser HP memblokir jendela login Google di dalam iframe. Izinkan pop-up atau buka aplikasi di tab baru untuk login.'
+          );
+        } else if (code === 'auth/popup-closed-by-user') {
+          setAuthError('Jendela login Google ditutup sebelum selesai.');
+        } else {
+          const msg =
+            error instanceof Error ? error.message : 'Gagal masuk dengan Google. Coba lagi.';
+          setAuthError(msg);
+          setShowOpenTabFallback(true);
+        }
+        setSigningIn(false);
+        return;
+      }
 
       if (code === 'auth/popup-blocked' || code === 'auth/popup-closed-by-user') {
         try {
@@ -528,8 +557,18 @@ export default function App() {
             </div>
 
             {authError && (
-              <div className="p-3 rounded-xl bg-[#4D111B] border border-[#E11D48] text-xs text-red-200">
-                {authError}
+              <div className="p-3 rounded-xl bg-[#4D111B] border border-[#E11D48] text-xs text-red-200 space-y-2">
+                <div>{authError}</div>
+                {showOpenTabFallback && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-white text-slate-950 font-semibold hover:bg-slate-100 transition-colors"
+                  >
+                    Buka di Tab Baru untuk Login
+                  </a>
+                )}
               </div>
             )}
 
