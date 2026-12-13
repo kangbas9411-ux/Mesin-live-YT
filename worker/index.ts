@@ -41,6 +41,7 @@ function buildRelayHeaders(secret?: string): Record<string, string> {
   if (trimmed) {
     headers['x-api-key'] = trimmed;
     headers['x-relay-secret'] = trimmed;
+    headers['Authorization'] = `Bearer ${trimmed}`;
   }
   return headers;
 }
@@ -67,9 +68,11 @@ export default {
 
     if (path === '/api/status' && request.method === 'GET') {
       const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      const relaySecretConfigured = Boolean(env.STREAM_RELAY_SECRET?.trim());
       let relayReachable: boolean | null = null;
       let relayFfmpegAvailable: boolean | null = null;
       let relayAuthRequired: boolean | null = null;
+      let relayAuthValid: boolean | null = null;
       let relayStatusCode: number | null = null;
       let relayError: string | null = null;
 
@@ -103,6 +106,19 @@ export default {
                 typeof healthData?.authRequired === 'boolean'
                   ? healthData.authRequired
                   : null;
+
+              if (relayReachable) {
+                try {
+                  const authCheckRes = await fetch(`${relayBase}/api/streams`, {
+                    method: 'GET',
+                    headers: buildRelayHeaders(env.STREAM_RELAY_SECRET),
+                    signal: AbortSignal.timeout(6000),
+                  });
+                  relayAuthValid = authCheckRes.ok;
+                } catch {
+                  relayAuthValid = null;
+                }
+              }
             } catch {
               relayReachable = false;
               relayError = 'Respons /api/health bukan JSON valid (kemungkinan terblokir halaman challenge/Access).';
@@ -121,9 +137,11 @@ export default {
         youtubeApiConfigured: Boolean(env.YOUTUBE_API_KEY?.trim()),
         driveApiConfigured: Boolean(env.GOOGLE_DRIVE_API_KEY?.trim()),
         streamRelayConfigured: Boolean(relayBase),
+        relaySecretConfigured,
         relayReachable,
         relayFfmpegAvailable,
         relayAuthRequired,
+        relayAuthValid,
         relayStatusCode,
         relayError,
       });
@@ -236,6 +254,17 @@ export default {
           };
 
           if (!relayRes.ok) {
+            if (relayRes.status === 401) {
+              const secretPresent = Boolean(env.STREAM_RELAY_SECRET?.trim());
+              return Response.json(
+                {
+                  error: secretPresent
+                    ? 'Akses ditolak oleh server PC (401): STREAM_RELAY_SECRET di Cloudflare belum cocok dengan API_SECRET di file .env PC (atau server.js belum di-restart).'
+                    : 'Akses ditolak oleh server PC (401): STREAM_RELAY_SECRET di Cloudflare masih kosong atau salah nama.',
+                },
+                { status: 401 }
+              );
+            }
             return Response.json(
               {
                 error:

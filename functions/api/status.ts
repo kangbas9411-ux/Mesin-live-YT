@@ -2,6 +2,7 @@ interface Env {
   YOUTUBE_API_KEY?: string;
   GOOGLE_DRIVE_API_KEY?: string;
   STREAM_RELAY_URL?: string;
+  STREAM_RELAY_SECRET?: string;
 }
 
 interface PagesContext {
@@ -10,6 +11,7 @@ interface PagesContext {
 
 export async function onRequestGet(context: PagesContext): Promise<Response> {
   const relayRaw = context.env.STREAM_RELAY_URL?.trim();
+  const relaySecret = context.env.STREAM_RELAY_SECRET?.trim();
   let relayBase: string | null = null;
   if (relayRaw) {
     try {
@@ -25,6 +27,7 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
   let relayReachable: boolean | null = null;
   let relayFfmpegAvailable: boolean | null = null;
   let relayAuthRequired: boolean | null = null;
+  let relayAuthValid: boolean | null = null;
   let relayStatusCode: number | null = null;
   let relayError: string | null = null;
 
@@ -56,6 +59,28 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
               : null;
           relayAuthRequired =
             typeof healthData?.authRequired === 'boolean' ? healthData.authRequired : null;
+
+          if (relayReachable) {
+            try {
+              const authHeaders: Record<string, string> = {
+                Accept: 'application/json',
+                'User-Agent': 'AmanLiveYoutube-Worker/1.0',
+              };
+              if (relaySecret) {
+                authHeaders['x-api-key'] = relaySecret;
+                authHeaders['x-relay-secret'] = relaySecret;
+                authHeaders['Authorization'] = `Bearer ${relaySecret}`;
+              }
+              const authCheckRes = await fetch(`${relayBase}/api/streams`, {
+                method: 'GET',
+                headers: authHeaders,
+                signal: AbortSignal.timeout(6000),
+              });
+              relayAuthValid = authCheckRes.ok;
+            } catch {
+              relayAuthValid = null;
+            }
+          }
         } catch {
           relayReachable = false;
           relayError = 'Respons /api/health bukan JSON valid (kemungkinan terblokir halaman challenge/Access).';
@@ -80,9 +105,11 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
     youtubeApiConfigured: Boolean(context.env.YOUTUBE_API_KEY?.trim()),
     driveApiConfigured: Boolean(context.env.GOOGLE_DRIVE_API_KEY?.trim()),
     streamRelayConfigured: Boolean(relayBase),
+    relaySecretConfigured: Boolean(relaySecret),
     relayReachable,
     relayFfmpegAvailable,
     relayAuthRequired,
+    relayAuthValid,
     relayStatusCode,
     relayError,
   });
