@@ -37,7 +37,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       const parsed = new URL(relayRaw);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
         const relayBase = parsed.origin + parsed.pathname.replace(/\/+$/, '');
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'AmanLiveYoutube-Worker/1.0',
+        };
         const secret = context.env.STREAM_RELAY_SECRET?.trim();
         if (secret) {
           headers['x-api-key'] = secret;
@@ -49,7 +53,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             method: 'POST',
             headers,
             body: JSON.stringify({ id: relayStreamId }),
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(10000),
           });
           if (relayRes.status !== 404) {
             const relayData = (await relayRes.json().catch(() => ({}))) as {
@@ -59,7 +63,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             };
             if (!relayRes.ok) {
               return Response.json(
-                { error: relayData?.error || 'Server relay gagal menghentikan siaran.' },
+                {
+                  error:
+                    relayData?.error ||
+                    `Server relay gagal menghentikan siaran (HTTP ${relayRes.status}).`,
+                },
                 { status: relayRes.status }
               );
             }
@@ -76,7 +84,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           method: 'POST',
           headers,
           body: JSON.stringify({ sessionId }),
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(10000),
         });
         if (legacyRes.ok) {
           const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<

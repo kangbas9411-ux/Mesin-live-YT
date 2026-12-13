@@ -32,7 +32,11 @@ function normalizeRelayBase(raw?: string): string | null {
 }
 
 function buildRelayHeaders(secret?: string): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'User-Agent': 'AmanLiveYoutube-Worker/1.0',
+  };
   const trimmed = secret?.trim();
   if (trimmed) {
     headers['x-api-key'] = trimmed;
@@ -48,6 +52,14 @@ function sanitizeRelayStreamId(raw: unknown): string | null {
   return trimmed;
 }
 
+function formatSafeRelayError(err: unknown): string {
+  if (!(err instanceof Error)) return 'Koneksi ke server relay gagal.';
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+    return 'Timeout menghubungi server relay (>9 detik).';
+  }
+  return `${err.name || 'Error'}: ${err.message.slice(0, 120)}`;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -58,32 +70,50 @@ export default {
       let relayReachable: boolean | null = null;
       let relayFfmpegAvailable: boolean | null = null;
       let relayAuthRequired: boolean | null = null;
+      let relayStatusCode: number | null = null;
+      let relayError: string | null = null;
 
       if (relayBase) {
         try {
           const healthRes = await fetch(`${relayBase}/api/health`, {
-            signal: AbortSignal.timeout(3500),
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'AmanLiveYoutube-Worker/1.0',
+              'Cache-Control': 'no-cache',
+            },
+            signal: AbortSignal.timeout(9000),
           });
+          relayStatusCode = healthRes.status;
+
           if (healthRes.ok) {
-            const healthData = (await healthRes.json()) as {
-              ok?: boolean;
-              ffmpeg?: { available?: boolean };
-              authRequired?: boolean;
-            };
-            relayReachable = Boolean(healthData?.ok ?? true);
-            relayFfmpegAvailable =
-              typeof healthData?.ffmpeg?.available === 'boolean'
-                ? healthData.ffmpeg.available
-                : null;
-            relayAuthRequired =
-              typeof healthData?.authRequired === 'boolean'
-                ? healthData.authRequired
-                : null;
+            const rawText = await healthRes.text();
+            try {
+              const healthData = JSON.parse(rawText) as {
+                ok?: boolean;
+                ffmpeg?: { available?: boolean };
+                authRequired?: boolean;
+              };
+              relayReachable = Boolean(healthData?.ok ?? true);
+              relayFfmpegAvailable =
+                typeof healthData?.ffmpeg?.available === 'boolean'
+                  ? healthData.ffmpeg.available
+                  : null;
+              relayAuthRequired =
+                typeof healthData?.authRequired === 'boolean'
+                  ? healthData.authRequired
+                  : null;
+            } catch {
+              relayReachable = false;
+              relayError = 'Respons /api/health bukan JSON valid (kemungkinan terblokir halaman challenge/Access).';
+            }
           } else {
             relayReachable = false;
+            relayError = `HTTP ${healthRes.status} ${healthRes.statusText || ''}`.trim();
           }
-        } catch {
+        } catch (err) {
           relayReachable = false;
+          relayError = formatSafeRelayError(err);
         }
       }
 
@@ -94,6 +124,8 @@ export default {
         relayReachable,
         relayFfmpegAvailable,
         relayAuthRequired,
+        relayStatusCode,
+        relayError,
       });
     }
 
@@ -183,7 +215,7 @@ export default {
               sourceUrl,
               loop: true,
             }),
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(15000),
           });
 
           if (relayRes.status === 404) {
@@ -191,7 +223,7 @@ export default {
               method: 'POST',
               headers,
               body: JSON.stringify({ driveUrl, streamKey, sessionId }),
-              signal: AbortSignal.timeout(12000),
+              signal: AbortSignal.timeout(15000),
             });
             const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<string, unknown>;
             return Response.json(legacyData, { status: legacyRes.status });
@@ -205,7 +237,11 @@ export default {
 
           if (!relayRes.ok) {
             return Response.json(
-              { error: relayData?.error || 'Server relay gagal memulai siaran.' },
+              {
+                error:
+                  relayData?.error ||
+                  `Server relay gagal memulai siaran (HTTP ${relayRes.status}).`,
+              },
               { status: relayRes.status }
             );
           }
@@ -265,8 +301,8 @@ export default {
               method: 'POST',
               headers,
               body: JSON.stringify({ id: relayStreamId }),
-              signal: AbortSignal.timeout(8000),
-            });
+            signal: AbortSignal.timeout(10000),
+          });
 
             if (relayRes.status !== 404) {
               const relayData = (await relayRes.json().catch(() => ({}))) as {
@@ -276,7 +312,11 @@ export default {
               };
               if (!relayRes.ok) {
                 return Response.json(
-                  { error: relayData?.error || 'Server relay gagal menghentikan siaran.' },
+                  {
+                    error:
+                      relayData?.error ||
+                      `Server relay gagal menghentikan siaran (HTTP ${relayRes.status}).`,
+                  },
                   { status: relayRes.status }
                 );
               }
@@ -293,7 +333,7 @@ export default {
             method: 'POST',
             headers,
             body: JSON.stringify({ sessionId }),
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(10000),
           });
           if (legacyRes.ok) {
             const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<

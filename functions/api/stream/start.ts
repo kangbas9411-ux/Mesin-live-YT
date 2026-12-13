@@ -58,7 +58,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       const parsed = new URL(relayRaw);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
         const relayBase = parsed.origin + parsed.pathname.replace(/\/+$/, '');
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'AmanLiveYoutube-Worker/1.0',
+        };
         const secret = context.env.STREAM_RELAY_SECRET?.trim();
         if (secret) {
           headers['x-api-key'] = secret;
@@ -76,7 +80,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             sourceUrl,
             loop: true,
           }),
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(15000),
         });
 
         if (relayRes.status === 404) {
@@ -84,7 +88,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             method: 'POST',
             headers,
             body: JSON.stringify({ driveUrl, streamKey, sessionId }),
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(15000),
           });
           const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<
             string,
@@ -101,7 +105,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
         if (!relayRes.ok) {
           return Response.json(
-            { error: relayData?.error || 'Server relay gagal memulai siaran.' },
+            {
+              error:
+                relayData?.error ||
+                `Server relay gagal memulai siaran (HTTP ${relayRes.status}).`,
+            },
             { status: relayRes.status }
           );
         }
