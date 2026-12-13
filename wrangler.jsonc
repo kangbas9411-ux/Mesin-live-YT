@@ -3,6 +3,9 @@
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-30",
   "keep_vars": true,
+  "vars": {
+    "STREAM_RELAY_URL": "https://server.kangbas.my.id"
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
