@@ -87,9 +87,20 @@ export function buildDriveUrls(fileId: string) {
   const safeId = encodeURIComponent(fileId);
   return {
     previewUrl: `https://drive.google.com/file/d/${safeId}/preview`,
-    directDownloadUrl: `https://drive.google.com/uc?export=download&id=${safeId}`,
+    directDownloadUrl: `https://drive.usercontent.google.com/download?id=${safeId}&export=download&confirm=t`,
     openUrl: `https://drive.google.com/file/d/${safeId}/view`,
   };
+}
+
+export function buildDriveFfmpegUrl(fileId: string, driveApiKey?: string): string {
+  const safeId = encodeURIComponent(fileId);
+  const trimmedKey = driveApiKey?.trim();
+  if (trimmedKey) {
+    return `https://www.googleapis.com/drive/v3/files/${safeId}?alt=media&key=${encodeURIComponent(
+      trimmedKey
+    )}`;
+  }
+  return `https://drive.usercontent.google.com/download?id=${safeId}&export=download&confirm=t`;
 }
 
 export function isValidStreamKey(streamKey: string): boolean {

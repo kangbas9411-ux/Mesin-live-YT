@@ -23,9 +23,10 @@ interface QrisPaywallModalProps {
 
 function normalizeWaNumber(raw: string): string {
   const digits = raw.replace(/\D/g, '');
-  if (!digits) return '6285266709411';
-  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
-  return digits;
+  if (!digits) return '6282360815136';
+  const normalized = digits.startsWith('0') ? `62${digits.slice(1)}` : digits;
+  if (normalized === '6285266709411') return '6282360815136';
+  return normalized;
 }
 
 export function QrisPaywallModal({
@@ -48,7 +49,7 @@ export function QrisPaywallModal({
   const isPending =
     userDoc.subscriptionStatus === 'pending_payment' || pendingRequest?.status === 'pending';
 
-  const waTarget = normalizeWaNumber(config.adminWhatsapp || '6285266709411');
+  const waTarget = normalizeWaNumber(config.adminWhatsapp || '6282360815136');
   const displayWa = waTarget.startsWith('62') ? `0${waTarget.slice(2)}` : waTarget;
 
   const defaultWaMessage = `Halo Admin, saya sudah membayar ${formattedPrice} lewat QRIS ${config.qrisMerchantName} untuk perpanjang akses AMAN LIVE YOUTUBE.\n\nEmail Akun: ${userDoc.email}\nNama Pengirim: ${pendingRequest?.senderName || senderName || userDoc.displayName}\nBukti Pembayaran: ${pendingRequest?.note || note || '-'}`;

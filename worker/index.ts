@@ -1,4 +1,5 @@
 import {
+  buildDriveFfmpegUrl,
   buildDriveUrls,
   extractDriveFileId,
   inspectGoogleDriveFile,
@@ -30,16 +31,69 @@ function normalizeRelayBase(raw?: string): string | null {
   }
 }
 
+function buildRelayHeaders(secret?: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const trimmed = secret?.trim();
+  if (trimmed) {
+    headers['x-api-key'] = trimmed;
+    headers['x-relay-secret'] = trimmed;
+  }
+  return headers;
+}
+
+function sanitizeRelayStreamId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
 
     if (path === '/api/status' && request.method === 'GET') {
+      const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      let relayReachable: boolean | null = null;
+      let relayFfmpegAvailable: boolean | null = null;
+      let relayAuthRequired: boolean | null = null;
+
+      if (relayBase) {
+        try {
+          const healthRes = await fetch(`${relayBase}/api/health`, {
+            signal: AbortSignal.timeout(3500),
+          });
+          if (healthRes.ok) {
+            const healthData = (await healthRes.json()) as {
+              ok?: boolean;
+              ffmpeg?: { available?: boolean };
+              authRequired?: boolean;
+            };
+            relayReachable = Boolean(healthData?.ok ?? true);
+            relayFfmpegAvailable =
+              typeof healthData?.ffmpeg?.available === 'boolean'
+                ? healthData.ffmpeg.available
+                : null;
+            relayAuthRequired =
+              typeof healthData?.authRequired === 'boolean'
+                ? healthData.authRequired
+                : null;
+          } else {
+            relayReachable = false;
+          }
+        } catch {
+          relayReachable = false;
+        }
+      }
+
       return Response.json({
         youtubeApiConfigured: Boolean(env.YOUTUBE_API_KEY?.trim()),
         driveApiConfigured: Boolean(env.GOOGLE_DRIVE_API_KEY?.trim()),
-        streamRelayConfigured: Boolean(normalizeRelayBase(env.STREAM_RELAY_URL)),
+        streamRelayConfigured: Boolean(relayBase),
+        relayReachable,
+        relayFfmpegAvailable,
+        relayAuthRequired,
       });
     }
 
@@ -93,7 +147,9 @@ export default {
         const driveUrl = typeof body?.driveUrl === 'string' ? body.driveUrl.trim() : '';
         const streamKey = typeof body?.streamKey === 'string' ? body.streamKey.trim() : '';
         const sessionId =
-          typeof body?.sessionId === 'string' ? body.sessionId.trim().slice(0, 128) : 'default';
+          typeof body?.sessionId === 'string' && body.sessionId.trim()
+            ? body.sessionId.trim().slice(0, 128)
+            : 'default';
 
         const fileId = extractDriveFileId(driveUrl);
         if (!fileId) {
@@ -110,26 +166,65 @@ export default {
           );
         }
 
+        const { previewUrl } = buildDriveUrls(fileId);
         const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+
         if (relayBase) {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (env.STREAM_RELAY_SECRET?.trim()) {
-            headers['x-relay-secret'] = env.STREAM_RELAY_SECRET.trim();
-          }
-          const relayRes = await fetch(`${relayBase}/api/stream/start`, {
+          const headers = buildRelayHeaders(env.STREAM_RELAY_SECRET);
+          const sourceUrl = buildDriveFfmpegUrl(fileId, env.GOOGLE_DRIVE_API_KEY);
+
+          const relayRes = await fetch(`${relayBase}/api/streams/start`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ driveUrl, streamKey, sessionId }),
-            signal: AbortSignal.timeout(10000),
+            body: JSON.stringify({
+              title: `AMAN LIVE YOUTUBE (${sessionId.slice(0, 12)})`,
+              streamKey,
+              sourceType: 'url',
+              sourceUrl,
+              loop: true,
+            }),
+            signal: AbortSignal.timeout(12000),
           });
-          const relayData = await relayRes.json();
-          return Response.json(relayData, { status: relayRes.status });
+
+          if (relayRes.status === 404) {
+            const legacyRes = await fetch(`${relayBase}/api/stream/start`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ driveUrl, streamKey, sessionId }),
+              signal: AbortSignal.timeout(12000),
+            });
+            const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<string, unknown>;
+            return Response.json(legacyData, { status: legacyRes.status });
+          }
+
+          const relayData = (await relayRes.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+            stream?: { id?: string; startedAt?: string };
+          };
+
+          if (!relayRes.ok) {
+            return Response.json(
+              { error: relayData?.error || 'Server relay gagal memulai siaran.' },
+              { status: relayRes.status }
+            );
+          }
+
+          return Response.json({
+            ok: true,
+            relayActive: true,
+            relayStreamId: sanitizeRelayStreamId(relayData?.stream?.id),
+            fileId,
+            previewUrl,
+            startedAt: relayData?.stream?.startedAt || new Date().toISOString(),
+            message: 'Siaran langsung dikirim ke server YouTube.',
+          });
         }
 
-        const { previewUrl } = buildDriveUrls(fileId);
         return Response.json({
           ok: true,
           relayActive: false,
+          relayStreamId: null,
           fileId,
           previewUrl,
           startedAt: new Date().toISOString(),
@@ -138,8 +233,8 @@ export default {
         });
       } catch {
         return Response.json(
-          { error: 'Gagal memulai sesi siaran.' },
-          { status: 400 }
+          { error: 'Gagal memulai sesi siaran atau menghubungi server relay.' },
+          { status: 502 }
         );
       }
     }
@@ -147,29 +242,66 @@ export default {
     if (path === '/api/stream/stop' && request.method === 'POST') {
       try {
         let sessionId = 'default';
+        let relayStreamId: string | null = null;
         try {
-          const body = (await request.json()) as { sessionId?: unknown };
+          const body = (await request.json()) as {
+            sessionId?: unknown;
+            relayStreamId?: unknown;
+          };
           if (typeof body?.sessionId === 'string' && body.sessionId.trim()) {
             sessionId = body.sessionId.trim().slice(0, 128);
           }
+          relayStreamId = sanitizeRelayStreamId(body?.relayStreamId);
         } catch {
           // Allow empty POST body
         }
 
         const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
         if (relayBase) {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (env.STREAM_RELAY_SECRET?.trim()) {
-            headers['x-relay-secret'] = env.STREAM_RELAY_SECRET.trim();
+          const headers = buildRelayHeaders(env.STREAM_RELAY_SECRET);
+
+          if (relayStreamId) {
+            const relayRes = await fetch(`${relayBase}/api/streams/stop`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ id: relayStreamId }),
+              signal: AbortSignal.timeout(8000),
+            });
+
+            if (relayRes.status !== 404) {
+              const relayData = (await relayRes.json().catch(() => ({}))) as {
+                ok?: boolean;
+                error?: string;
+                stoppedIds?: string[];
+              };
+              if (!relayRes.ok) {
+                return Response.json(
+                  { error: relayData?.error || 'Server relay gagal menghentikan siaran.' },
+                  { status: relayRes.status }
+                );
+              }
+              return Response.json({
+                ok: true,
+                stoppedIds: relayData?.stoppedIds ?? [relayStreamId],
+                stoppedAt: new Date().toISOString(),
+                message: 'Siaran dihentikan.',
+              });
+            }
           }
-          const relayRes = await fetch(`${relayBase}/api/stream/stop`, {
+
+          const legacyRes = await fetch(`${relayBase}/api/stream/stop`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ sessionId }),
             signal: AbortSignal.timeout(8000),
           });
-          const relayData = await relayRes.json();
-          return Response.json(relayData, { status: relayRes.status });
+          if (legacyRes.ok) {
+            const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<
+              string,
+              unknown
+            >;
+            return Response.json(legacyData, { status: legacyRes.status });
+          }
         }
       } catch {
         // Fallback response below

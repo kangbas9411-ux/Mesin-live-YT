@@ -1,10 +1,12 @@
 import {
+  buildDriveFfmpegUrl,
   buildDriveUrls,
   extractDriveFileId,
   isValidStreamKey,
 } from '../../../shared/mediaHandlers';
 
 interface Env {
+  GOOGLE_DRIVE_API_KEY?: string;
   STREAM_RELAY_URL?: string;
   STREAM_RELAY_SECRET?: string;
 }
@@ -12,6 +14,13 @@ interface Env {
 interface PagesContext {
   request: Request;
   env: Env;
+}
+
+function sanitizeRelayStreamId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(trimmed)) return null;
+  return trimmed;
 }
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
@@ -43,31 +52,76 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       );
     }
 
+    const { previewUrl } = buildDriveUrls(fileId);
     const relayRaw = context.env.STREAM_RELAY_URL?.trim();
     if (relayRaw) {
       const parsed = new URL(relayRaw);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
         const relayBase = parsed.origin + parsed.pathname.replace(/\/+$/, '');
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (context.env.STREAM_RELAY_SECRET?.trim()) {
-          headers['x-relay-secret'] = context.env.STREAM_RELAY_SECRET.trim();
+        const secret = context.env.STREAM_RELAY_SECRET?.trim();
+        if (secret) {
+          headers['x-api-key'] = secret;
+          headers['x-relay-secret'] = secret;
         }
-        const relayRes = await fetch(`${relayBase}/api/stream/start`, {
+
+        const sourceUrl = buildDriveFfmpegUrl(fileId, context.env.GOOGLE_DRIVE_API_KEY);
+        const relayRes = await fetch(`${relayBase}/api/streams/start`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ driveUrl, streamKey, sessionId }),
-          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({
+            title: `AMAN LIVE YOUTUBE (${sessionId.slice(0, 12)})`,
+            streamKey,
+            sourceType: 'url',
+            sourceUrl,
+            loop: true,
+          }),
+          signal: AbortSignal.timeout(12000),
         });
-        const relayData = await relayRes.json();
-        return Response.json(relayData, { status: relayRes.status });
+
+        if (relayRes.status === 404) {
+          const legacyRes = await fetch(`${relayBase}/api/stream/start`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ driveUrl, streamKey, sessionId }),
+            signal: AbortSignal.timeout(12000),
+          });
+          const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<
+            string,
+            unknown
+          >;
+          return Response.json(legacyData, { status: legacyRes.status });
+        }
+
+        const relayData = (await relayRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          stream?: { id?: string; startedAt?: string };
+        };
+
+        if (!relayRes.ok) {
+          return Response.json(
+            { error: relayData?.error || 'Server relay gagal memulai siaran.' },
+            { status: relayRes.status }
+          );
+        }
+
+        return Response.json({
+          ok: true,
+          relayActive: true,
+          relayStreamId: sanitizeRelayStreamId(relayData?.stream?.id),
+          fileId,
+          previewUrl,
+          startedAt: relayData?.stream?.startedAt || new Date().toISOString(),
+          message: 'Siaran langsung dikirim ke server YouTube.',
+        });
       }
     }
-
-    const { previewUrl } = buildDriveUrls(fileId);
 
     return Response.json({
       ok: true,
       relayActive: false,
+      relayStreamId: null,
       fileId,
       previewUrl,
       startedAt: new Date().toISOString(),
@@ -75,8 +129,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     });
   } catch {
     return Response.json(
-      { error: 'Gagal memulai sesi siaran.' },
-      { status: 400 }
+      { error: 'Gagal memulai sesi siaran atau menghubungi server relay.' },
+      { status: 502 }
     );
   }
 }

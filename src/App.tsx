@@ -66,6 +66,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const trialSecondsRef = useRef(0);
+  const activeRelayStreamIdRef = useRef<string | null>(null);
 
   const isAdmin = isAdminEmail(firebaseUser?.email, firebaseUser?.emailVerified);
 
@@ -110,7 +111,17 @@ export default function App() {
       configRef,
       (snap) => {
         if (snap.exists()) {
-          setAppConfig({ ...DEFAULT_APP_CONFIG, ...(snap.data() as Partial<AppConfigDoc>) });
+          const raw = snap.data() as Partial<AppConfigDoc>;
+          const normalizedWa = raw.adminWhatsapp?.replace(/\D/g, '');
+          const safeWa =
+            normalizedWa === '6285266709411' || normalizedWa === '085266709411'
+              ? DEFAULT_APP_CONFIG.adminWhatsapp
+              : raw.adminWhatsapp;
+          setAppConfig({
+            ...DEFAULT_APP_CONFIG,
+            ...raw,
+            ...(safeWa !== undefined ? { adminWhatsapp: safeWa } : {}),
+          });
         }
       },
       (error) => {
@@ -223,10 +234,15 @@ export default function App() {
         if (nextTrial >= appConfig.trialSecondsLimit) {
           // Stop live completely at 2 minutes
           window.clearInterval(timer);
+          const streamIdToStop = activeRelayStreamIdRef.current;
+          activeRelayStreamIdRef.current = null;
           fetch('/api/stream/stop', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId: firebaseUser.uid }),
+            body: JSON.stringify({
+              sessionId: firebaseUser.uid,
+              relayStreamId: streamIdToStop,
+            }),
           }).catch(() => {});
           setIsLive(false);
           setStatusCode('BERHENTI');
@@ -293,10 +309,15 @@ export default function App() {
 
   const handleSignOut = async () => {
     if (isLive) {
+      const streamIdToStop = activeRelayStreamIdRef.current;
+      activeRelayStreamIdRef.current = null;
       fetch('/api/stream/stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: firebaseUser?.uid || 'default' }),
+        body: JSON.stringify({
+          sessionId: firebaseUser?.uid || 'default',
+          relayStreamId: streamIdToStop,
+        }),
       }).catch(() => {});
       setIsLive(false);
     }
@@ -385,6 +406,8 @@ export default function App() {
         return;
       }
 
+      activeRelayStreamIdRef.current =
+        typeof data.relayStreamId === 'string' && data.relayStreamId ? data.relayStreamId : null;
       setIsLive(true);
       setElapsedSeconds(0);
       setStatusCode('LIVE');
@@ -400,11 +423,16 @@ export default function App() {
 
   const handleStopLive = async () => {
     setStoppingLive(true);
+    const streamIdToStop = activeRelayStreamIdRef.current;
+    activeRelayStreamIdRef.current = null;
     try {
       const res = await fetch('/api/stream/stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: firebaseUser?.uid || 'default' }),
+        body: JSON.stringify({
+          sessionId: firebaseUser?.uid || 'default',
+          relayStreamId: streamIdToStop,
+        }),
       });
       const data = await res.json();
       setIsLive(false);
@@ -534,7 +562,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#090E1A] text-white">
       {/* Top Bar: solid tanpa tombol Deploy di pojok kanan atas */}
       <header className="sticky top-0 z-30 h-14 bg-[#111927] border-b border-slate-700 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-4">
           <a
             href="#panel"
             onClick={(e) => {
@@ -572,7 +600,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 lg:px-8 py-4">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 lg:py-6">
         {isAdmin && activeView === 'admin' ? (
           <AdminPanel
             adminEmail={firebaseUser.email || ''}
@@ -580,40 +608,46 @@ export default function App() {
             onNotify={notify}
           />
         ) : (
-          <div className="space-y-4">
-            <PreviewPanel
-              driveResult={driveResult}
-              testingLink={testingLink}
-              errorMsg={previewError}
-            />
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start">
+            <div className="lg:col-span-7 min-w-0 lg:sticky lg:top-20">
+              <PreviewPanel
+                driveResult={driveResult}
+                testingLink={testingLink}
+                errorMsg={previewError}
+              />
+            </div>
 
-            <ControlPanel
-              driveUrl={driveUrl}
-              onChangeDriveUrl={(v) => {
-                setDriveUrl(v);
-                if (statusCode !== 'SIAP') setStatusCode('SIAP');
-              }}
-              streamKey={streamKey}
-              onChangeStreamKey={setStreamKey}
-              onTestLink={handleTestLink}
-              onStartLive={handleStartLive}
-              onStopLive={handleStopLive}
-              testingLink={testingLink}
-              startingLive={startingLive}
-              stoppingLive={stoppingLive}
-              isLive={isLive}
-              statusCode={statusCode}
-              statusDetail={statusDetail}
-              elapsedSeconds={elapsedSeconds}
-              accessLabel={accessLabel}
-            />
+            <div className="lg:col-span-5 min-w-0">
+              <ControlPanel
+                driveUrl={driveUrl}
+                onChangeDriveUrl={(v) => {
+                  setDriveUrl(v);
+                  if (statusCode !== 'SIAP') setStatusCode('SIAP');
+                }}
+                streamKey={streamKey}
+                onChangeStreamKey={setStreamKey}
+                onTestLink={handleTestLink}
+                onStartLive={handleStartLive}
+                onStopLive={handleStopLive}
+                testingLink={testingLink}
+                startingLive={startingLive}
+                stoppingLive={stoppingLive}
+                isLive={isLive}
+                statusCode={statusCode}
+                statusDetail={statusDetail}
+                elapsedSeconds={elapsedSeconds}
+                accessLabel={accessLabel}
+              />
+            </div>
           </div>
         )}
       </main>
 
-      <footer className="border-t border-slate-700 bg-[#111927] px-4 sm:px-6 lg:px-8 py-3 text-xs text-slate-300 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-        <span>AMAN LIVE YOUTUBE · {firebaseUser.email}</span>
-        <span className="font-mono">v1.0</span>
+      <footer className="border-t border-slate-700 bg-[#111927] px-4 sm:px-6 lg:px-8 py-3 text-xs text-slate-300">
+        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+          <span>AMAN LIVE YOUTUBE · {firebaseUser.email}</span>
+          <span className="font-mono">v1.0</span>
+        </div>
       </footer>
 
       {/* Non-skippable QRIS Paywall when 2-minute trial expires */}

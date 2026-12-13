@@ -23,7 +23,7 @@ export const DEFAULT_APP_CONFIG: AppConfigDoc = {
   qrisMerchantName: 'LEMARI KANGBAS',
   qrisMerchantSubtitle: 'QRIS Nasional · admin@kangbas.my.id',
   qrisImageUrl: '/qris-lemari-kangbas.jpg',
-  adminWhatsapp: '6285266709411',
+  adminWhatsapp: '6282360815136',
 };
 
 export interface UserAccountDoc {
