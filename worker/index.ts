@@ -2,6 +2,7 @@ import {
   buildDriveFfmpegUrl,
   buildDriveUrls,
   extractDriveFileId,
+  getStreamQualityPreset,
   inspectGoogleDriveFile,
   inspectYoutubeLive,
   isValidStreamKey,
@@ -192,10 +193,12 @@ export default {
         const body = (await request.json()) as {
           driveUrl?: unknown;
           streamKey?: unknown;
+          qualityMode?: unknown;
           sessionId?: unknown;
         };
         const driveUrl = typeof body?.driveUrl === 'string' ? body.driveUrl.trim() : '';
         const streamKey = typeof body?.streamKey === 'string' ? body.streamKey.trim() : '';
+        const qualityPreset = getStreamQualityPreset(body?.qualityMode);
         const sessionId =
           typeof body?.sessionId === 'string' && body.sessionId.trim()
             ? body.sessionId.trim().slice(0, 128)
@@ -232,6 +235,19 @@ export default {
               sourceType: 'url',
               sourceUrl,
               loop: true,
+              qualityMode: qualityPreset.mode,
+              resolution: qualityPreset.resolution,
+              fps: qualityPreset.fps,
+              videoBitrateKbps: qualityPreset.videoBitrateKbps,
+              maxrateKbps: qualityPreset.maxrateKbps,
+              bufsizeKbps: qualityPreset.bufsizeKbps,
+              audioBitrateKbps: qualityPreset.audioBitrateKbps,
+              audioSampleRate: qualityPreset.audioSampleRate,
+              audioChannels: qualityPreset.audioChannels,
+              encoder: qualityPreset.encoder,
+              preset: qualityPreset.preset,
+              copyCodec: qualityPreset.smartCopy,
+              smartCopy: qualityPreset.smartCopy,
             }),
             signal: AbortSignal.timeout(15000),
           });
@@ -240,7 +256,12 @@ export default {
             const legacyRes = await fetch(`${relayBase}/api/stream/start`, {
               method: 'POST',
               headers,
-              body: JSON.stringify({ driveUrl, streamKey, sessionId }),
+              body: JSON.stringify({
+                driveUrl,
+                streamKey,
+                qualityMode: qualityPreset.mode,
+                sessionId,
+              }),
               signal: AbortSignal.timeout(15000),
             });
             const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<string, unknown>;
@@ -250,7 +271,7 @@ export default {
           const relayData = (await relayRes.json().catch(() => ({}))) as {
             ok?: boolean;
             error?: string;
-            stream?: { id?: string; startedAt?: string };
+            stream?: { id?: string; startedAt?: string; status?: string };
           };
 
           if (!relayRes.ok) {
@@ -275,14 +296,46 @@ export default {
             );
           }
 
+          const relayStreamId = sanitizeRelayStreamId(relayData?.stream?.id);
+
+          // Verify FFmpeg did not immediately exit with an error right after spawn
+          if (relayStreamId) {
+            await new Promise((resolve) => setTimeout(resolve, 1400));
+            try {
+              const verifyRes = await fetch(`${relayBase}/api/streams`, {
+                method: 'GET',
+                headers,
+                signal: AbortSignal.timeout(5000),
+              });
+              if (verifyRes.ok) {
+                const verifyJson = (await verifyRes.json()) as {
+                  streams?: Array<{ id?: string; status?: string }>;
+                };
+                const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
+                if (matched && matched.status === 'error') {
+                  return Response.json(
+                    {
+                      error:
+                        'Proses FFmpeg langsung berhenti sesaat setelah dimulai. Periksa kembali akses publik Google Drive dan Stream Key YouTube Anda.',
+                    },
+                    { status: 502 }
+                  );
+                }
+              }
+            } catch {
+              // Ignore verification probe timeout and allow active session
+            }
+          }
+
           return Response.json({
             ok: true,
             relayActive: true,
-            relayStreamId: sanitizeRelayStreamId(relayData?.stream?.id),
+            relayStreamId,
             fileId,
             previewUrl,
+            qualityMode: qualityPreset.mode,
             startedAt: relayData?.stream?.startedAt || new Date().toISOString(),
-            message: 'Siaran langsung dikirim ke server YouTube.',
+            message: `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`,
           });
         }
 
@@ -381,6 +434,51 @@ export default {
         stoppedAt: new Date().toISOString(),
         message: 'Siaran dihentikan.',
       });
+    }
+
+    if (path === '/api/stream/health' && request.method === 'GET') {
+      const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      const relayStreamId = sanitizeRelayStreamId(url.searchParams.get('relayStreamId'));
+      if (!relayBase || !relayStreamId) {
+        return Response.json({ ok: true, relayActive: false, alive: null, status: 'preview' });
+      }
+
+      try {
+        const headers = buildRelayHeaders(env.STREAM_RELAY_SECRET);
+        const verifyRes = await fetch(`${relayBase}/api/streams`, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!verifyRes.ok) {
+          return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
+        }
+        const verifyJson = (await verifyRes.json()) as {
+          streams?: Array<{ id?: string; status?: string; error?: string; lastError?: string }>;
+        };
+        const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
+        if (!matched || matched.status === 'error' || matched.status === 'stopped') {
+          return Response.json({
+            ok: true,
+            relayActive: true,
+            alive: false,
+            status: matched?.status || 'stopped',
+            error:
+              matched?.error ||
+              matched?.lastError ||
+              'Proses FFmpeg terputus atau berhenti di server relay.',
+          });
+        }
+        return Response.json({
+          ok: true,
+          relayActive: true,
+          alive: true,
+          status: matched.status || 'running',
+          error: null,
+        });
+      } catch {
+        return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
+      }
     }
 
     if (path.startsWith('/api/')) {

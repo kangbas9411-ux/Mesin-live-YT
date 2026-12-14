@@ -2,6 +2,7 @@ import {
   buildDriveFfmpegUrl,
   buildDriveUrls,
   extractDriveFileId,
+  getStreamQualityPreset,
   isValidStreamKey,
 } from '../../../shared/mediaHandlers';
 
@@ -28,10 +29,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     const body = (await context.request.json()) as {
       driveUrl?: unknown;
       streamKey?: unknown;
+      qualityMode?: unknown;
       sessionId?: unknown;
     };
     const driveUrl = typeof body?.driveUrl === 'string' ? body.driveUrl.trim() : '';
     const streamKey = typeof body?.streamKey === 'string' ? body.streamKey.trim() : '';
+    const qualityPreset = getStreamQualityPreset(body?.qualityMode);
     const sessionId =
       typeof body?.sessionId === 'string' && body.sessionId.trim()
         ? body.sessionId.trim().slice(0, 128)
@@ -67,6 +70,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         if (secret) {
           headers['x-api-key'] = secret;
           headers['x-relay-secret'] = secret;
+          headers['Authorization'] = `Bearer ${secret}`;
         }
 
         const sourceUrl = buildDriveFfmpegUrl(fileId, context.env.GOOGLE_DRIVE_API_KEY);
@@ -79,6 +83,19 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             sourceType: 'url',
             sourceUrl,
             loop: true,
+            qualityMode: qualityPreset.mode,
+            resolution: qualityPreset.resolution,
+            fps: qualityPreset.fps,
+            videoBitrateKbps: qualityPreset.videoBitrateKbps,
+            maxrateKbps: qualityPreset.maxrateKbps,
+            bufsizeKbps: qualityPreset.bufsizeKbps,
+            audioBitrateKbps: qualityPreset.audioBitrateKbps,
+            audioSampleRate: qualityPreset.audioSampleRate,
+            audioChannels: qualityPreset.audioChannels,
+            encoder: qualityPreset.encoder,
+            preset: qualityPreset.preset,
+            copyCodec: qualityPreset.smartCopy,
+            smartCopy: qualityPreset.smartCopy,
           }),
           signal: AbortSignal.timeout(15000),
         });
@@ -87,7 +104,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           const legacyRes = await fetch(`${relayBase}/api/stream/start`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ driveUrl, streamKey, sessionId }),
+            body: JSON.stringify({
+              driveUrl,
+              streamKey,
+              qualityMode: qualityPreset.mode,
+              sessionId,
+            }),
             signal: AbortSignal.timeout(15000),
           });
           const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<
@@ -104,6 +126,16 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         };
 
         if (!relayRes.ok) {
+          if (relayRes.status === 401) {
+            return Response.json(
+              {
+                error: secret
+                  ? 'Akses ditolak oleh server PC (401): STREAM_RELAY_SECRET belum cocok dengan API_SECRET di .env PC.'
+                  : 'Akses ditolak oleh server PC (401): STREAM_RELAY_SECRET masih kosong.',
+              },
+              { status: 401 }
+            );
+          }
           return Response.json(
             {
               error:
@@ -114,14 +146,44 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           );
         }
 
+        const relayStreamId = sanitizeRelayStreamId(relayData?.stream?.id);
+        if (relayStreamId) {
+          await new Promise((resolve) => setTimeout(resolve, 1400));
+          try {
+            const verifyRes = await fetch(`${relayBase}/api/streams`, {
+              method: 'GET',
+              headers,
+              signal: AbortSignal.timeout(5000),
+            });
+            if (verifyRes.ok) {
+              const verifyJson = (await verifyRes.json()) as {
+                streams?: Array<{ id?: string; status?: string }>;
+              };
+              const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
+              if (matched && matched.status === 'error') {
+                return Response.json(
+                  {
+                    error:
+                      'Proses FFmpeg langsung berhenti sesaat setelah dimulai. Periksa kembali akses publik Google Drive dan Stream Key YouTube Anda.',
+                  },
+                  { status: 502 }
+                );
+              }
+            }
+          } catch {
+            // Ignore probe timeout
+          }
+        }
+
         return Response.json({
           ok: true,
           relayActive: true,
-          relayStreamId: sanitizeRelayStreamId(relayData?.stream?.id),
+          relayStreamId,
           fileId,
           previewUrl,
+          qualityMode: qualityPreset.mode,
           startedAt: relayData?.stream?.startedAt || new Date().toISOString(),
-          message: 'Siaran langsung dikirim ke server YouTube.',
+          message: `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`,
         });
       }
     }

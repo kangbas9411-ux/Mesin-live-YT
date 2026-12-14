@@ -107,6 +107,108 @@ export function isValidStreamKey(streamKey: string): boolean {
   return /^[a-zA-Z0-9._-]{4,200}$/.test(streamKey.trim());
 }
 
+export type StreamQualityMode = 'auto' | '480p' | '720p' | '1080p';
+
+export interface StreamQualityPreset {
+  mode: StreamQualityMode;
+  label: string;
+  resolution: string;
+  maxWidth: number;
+  maxHeight: number;
+  fps: 25 | 30;
+  videoBitrateKbps: number;
+  maxrateKbps: number;
+  bufsizeKbps: number;
+  audioBitrateKbps: number;
+  audioSampleRate: 44100;
+  audioChannels: 2;
+  encoder: 'libx264';
+  preset: 'veryfast';
+  smartCopy: boolean;
+}
+
+const STREAM_QUALITY_PRESETS: Record<StreamQualityMode, StreamQualityPreset> = {
+  auto: {
+    mode: 'auto',
+    label: 'Otomatis (Jaga Kualitas Asli / Ringan Stabil)',
+    resolution: '854x480',
+    maxWidth: 1280,
+    maxHeight: 720,
+    fps: 25,
+    videoBitrateKbps: 1000,
+    maxrateKbps: 1000,
+    bufsizeKbps: 2000,
+    audioBitrateKbps: 96,
+    audioSampleRate: 44100,
+    audioChannels: 2,
+    encoder: 'libx264',
+    preset: 'veryfast',
+    smartCopy: true,
+  },
+  '480p': {
+    mode: '480p',
+    label: '480p Ringan & Stabil (854x480 · 25 FPS · 1000 kbps)',
+    resolution: '854x480',
+    maxWidth: 854,
+    maxHeight: 480,
+    fps: 25,
+    videoBitrateKbps: 1000,
+    maxrateKbps: 1000,
+    bufsizeKbps: 2000,
+    audioBitrateKbps: 96,
+    audioSampleRate: 44100,
+    audioChannels: 2,
+    encoder: 'libx264',
+    preset: 'veryfast',
+    smartCopy: true,
+  },
+  '720p': {
+    mode: '720p',
+    label: '720p HD (1280x720 · 30 FPS · 2500 kbps)',
+    resolution: '1280x720',
+    maxWidth: 1280,
+    maxHeight: 720,
+    fps: 30,
+    videoBitrateKbps: 2500,
+    maxrateKbps: 2500,
+    bufsizeKbps: 5000,
+    audioBitrateKbps: 128,
+    audioSampleRate: 44100,
+    audioChannels: 2,
+    encoder: 'libx264',
+    preset: 'veryfast',
+    smartCopy: true,
+  },
+  '1080p': {
+    mode: '1080p',
+    label: '1080p Full HD (1920x1080 · 30 FPS · 4500 kbps)',
+    resolution: '1920x1080',
+    maxWidth: 1920,
+    maxHeight: 1080,
+    fps: 30,
+    videoBitrateKbps: 4500,
+    maxrateKbps: 4500,
+    bufsizeKbps: 9000,
+    audioBitrateKbps: 128,
+    audioSampleRate: 44100,
+    audioChannels: 2,
+    encoder: 'libx264',
+    preset: 'veryfast',
+    smartCopy: true,
+  },
+};
+
+export function normalizeStreamQualityMode(raw: unknown): StreamQualityMode {
+  if (raw === '480p' || raw === '720p' || raw === '1080p' || raw === 'auto') {
+    return raw;
+  }
+  return 'auto';
+}
+
+export function getStreamQualityPreset(raw: unknown): StreamQualityPreset {
+  return STREAM_QUALITY_PRESETS[normalizeStreamQualityMode(raw)];
+}
+
 export async function inspectGoogleDriveFile(
   rawInput: string,
   driveApiKey?: string

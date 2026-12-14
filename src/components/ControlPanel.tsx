@@ -9,6 +9,7 @@ import {
   Search,
   Square,
 } from 'lucide-react';
+import type { StreamQualityMode } from '../../shared/mediaHandlers';
 import type { StreamStatusCode } from '../types/stream';
 
 interface ControlPanelProps {
@@ -16,6 +17,8 @@ interface ControlPanelProps {
   onChangeDriveUrl: (value: string) => void;
   streamKey: string;
   onChangeStreamKey: (value: string) => void;
+  qualityMode: StreamQualityMode;
+  onChangeQualityMode: (value: StreamQualityMode) => void;
   onTestLink: () => void;
   onStartLive: () => void;
   onStopLive: () => void;
@@ -41,6 +44,8 @@ export function ControlPanel({
   onChangeDriveUrl,
   streamKey,
   onChangeStreamKey,
+  qualityMode,
+  onChangeQualityMode,
   onTestLink,
   onStartLive,
   onStopLive,
@@ -160,6 +165,28 @@ export function ControlPanel({
             {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
           </button>
         </div>
+      </div>
+
+      {/* Kualitas Streaming */}
+      <div className="space-y-1.5">
+        <label
+          htmlFor="stream-quality-select"
+          className="block text-xs font-bold tracking-wide text-white"
+        >
+          KUALITAS STREAMING
+        </label>
+        <select
+          id="stream-quality-select"
+          value={qualityMode}
+          onChange={(e) => onChangeQualityMode(e.target.value as StreamQualityMode)}
+          disabled={isLive}
+          className="w-full min-h-[44px] px-3.5 py-2 text-xs sm:text-sm bg-[#090F1C] border border-slate-500 rounded-xl text-white focus:outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-500/35 disabled:bg-[#0D1526] disabled:text-slate-300"
+        >
+          <option value="auto">Otomatis (Jaga Kualitas Asli / Ringan Stabil)</option>
+          <option value="480p">480p Ringan &amp; Stabil (854x480 · 25 FPS · 1000 kbps)</option>
+          <option value="720p">720p HD (1280x720 · 30 FPS · 2500 kbps)</option>
+          <option value="1080p">1080p Full HD (1920x1080 · 30 FPS · 4500 kbps)</option>
+        </select>
       </div>
 
       {/* Tombol Mulai Live & Stop */}

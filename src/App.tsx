@@ -18,7 +18,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import type { DriveInspectResult } from '../shared/mediaHandlers';
+import type { DriveInspectResult, StreamQualityMode } from '../shared/mediaHandlers';
 import { AdminPanel } from './components/AdminPanel';
 import { ControlPanel } from './components/ControlPanel';
 import { PreviewPanel } from './components/PreviewPanel';
@@ -55,6 +55,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('panel');
   const [driveUrl, setDriveUrl] = useState('');
   const [streamKey, setStreamKey] = useState('');
+  const [qualityMode, setQualityMode] = useState<StreamQualityMode>('auto');
   const [testingLink, setTestingLink] = useState(false);
   const [startingLive, setStartingLive] = useState(false);
   const [stoppingLive, setStoppingLive] = useState(false);
@@ -68,6 +69,7 @@ export default function App() {
 
   const trialSecondsRef = useRef(0);
   const activeRelayStreamIdRef = useRef<string | null>(null);
+  const relayActiveRef = useRef(false);
 
   const isAdmin = isAdminEmail(firebaseUser?.email, firebaseUser?.emailVerified);
 
@@ -237,6 +239,7 @@ export default function App() {
           window.clearInterval(timer);
           const streamIdToStop = activeRelayStreamIdRef.current;
           activeRelayStreamIdRef.current = null;
+          relayActiveRef.current = false;
           fetch('/api/stream/stop', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -269,6 +272,49 @@ export default function App() {
     appConfig.monthlyPriceIdr,
     syncTrialProgress,
   ]);
+
+  // Monitor FFmpeg health while live so sudden disconnects never leave a fake LIVE badge
+  useEffect(() => {
+    if (!isLive || !relayActiveRef.current) return;
+
+    const healthTimer = window.setInterval(async () => {
+      const params = new URLSearchParams({
+        sessionId: firebaseUser?.uid || 'default',
+      });
+      if (activeRelayStreamIdRef.current) {
+        params.set('relayStreamId', activeRelayStreamIdRef.current);
+      }
+
+      try {
+        const res = await fetch(`/api/stream/health?${params.toString()}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          alive?: boolean | null;
+          error?: string | null;
+        };
+        if (data.alive === false) {
+          activeRelayStreamIdRef.current = null;
+          relayActiveRef.current = false;
+          setIsLive(false);
+          setStatusCode('GAGAL');
+          const msg =
+            data.error ||
+            'Koneksi streaming FFmpeg terputus atau berhenti. Periksa koneksi / Stream Key YouTube Anda.';
+          setStatusDetail(msg);
+          notify('Siaran terputus di server.');
+          if (!isTrialExempt && firebaseUser) {
+            await syncTrialProgress(trialSecondsRef.current, false);
+          }
+        }
+      } catch {
+        // Ignore transient browser network hiccup
+      }
+    }, 12000);
+
+    return () => {
+      window.clearInterval(healthTimer);
+    };
+  }, [isLive, firebaseUser, isTrialExempt, notify, syncTrialProgress]);
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
@@ -340,6 +386,7 @@ export default function App() {
     if (isLive) {
       const streamIdToStop = activeRelayStreamIdRef.current;
       activeRelayStreamIdRef.current = null;
+      relayActiveRef.current = false;
       fetch('/api/stream/stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -423,6 +470,7 @@ export default function App() {
         body: JSON.stringify({
           driveUrl,
           streamKey,
+          qualityMode,
           sessionId: firebaseUser?.uid || 'default',
         }),
       });
@@ -437,6 +485,7 @@ export default function App() {
 
       activeRelayStreamIdRef.current =
         typeof data.relayStreamId === 'string' && data.relayStreamId ? data.relayStreamId : null;
+      relayActiveRef.current = Boolean(data.relayActive);
       setIsLive(true);
       setElapsedSeconds(0);
       setStatusCode('LIVE');
@@ -454,6 +503,7 @@ export default function App() {
     setStoppingLive(true);
     const streamIdToStop = activeRelayStreamIdRef.current;
     activeRelayStreamIdRef.current = null;
+    relayActiveRef.current = false;
     try {
       const res = await fetch('/api/stream/stop', {
         method: 'POST',
@@ -665,6 +715,8 @@ export default function App() {
                 }}
                 streamKey={streamKey}
                 onChangeStreamKey={setStreamKey}
+                qualityMode={qualityMode}
+                onChangeQualityMode={setQualityMode}
                 onTestLink={handleTestLink}
                 onStartLive={handleStartLive}
                 onStopLive={handleStopLive}

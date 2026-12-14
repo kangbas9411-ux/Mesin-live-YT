@@ -1,44 +1,318 @@
 import 'dotenv/config';
-import { spawn, type ChildProcess } from 'child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import {
+  buildDriveFfmpegUrl,
   buildDriveUrls,
   extractDriveFileId,
+  getStreamQualityPreset,
   inspectGoogleDriveFile,
   inspectYoutubeLive,
   isValidStreamKey,
+  type StreamQualityPreset,
 } from './shared/mediaHandlers.ts';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const activeStreams = new Map<string, ChildProcess>();
+interface ActiveStreamSession {
+  proc: ChildProcess;
+  status: 'starting' | 'live' | 'error' | 'stopped';
+  lastError: string;
+  startedAt: string;
+}
+
+interface MediaProbeSummary {
+  videoCodec: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  bitrateKbps: number | null;
+  audioCodec: string | null;
+  audioSampleRate: number | null;
+  audioChannels: number | null;
+}
+
+const activeStreams = new Map<string, ActiveStreamSession>();
+
+function sanitizeFfmpegError(raw: string, secrets: string[]): string {
+  let sanitized = raw;
+  for (const secret of secrets) {
+    if (secret) {
+      sanitized = sanitized.split(secret).join('[REDACTED]');
+    }
+  }
+  sanitized = sanitized.replace(/rtmp:\/\/[^\s]+/gi, 'rtmp://a.rtmp.youtube.com/live2/[REDACTED]');
+  return sanitized.trim().slice(-240);
+}
 
 function stopSessionStream(sessionId: string): boolean {
   const existing = activeStreams.get(sessionId);
   if (!existing) return false;
+
+  existing.status = 'stopped';
   activeStreams.delete(sessionId);
+
+  const { proc } = existing;
   try {
-    existing.kill('SIGTERM');
+    if (proc.stdin && proc.stdin.writable) {
+      proc.stdin.write('q\n');
+      proc.stdin.end();
+    }
+  } catch {
+    // Ignore stdin close errors
+  }
+
+  try {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+    }
   } catch {
     // Ignore if already exited
   }
+
+  const killTimer = setTimeout(() => {
+    try {
+      if (proc.exitCode === null) {
+        proc.kill('SIGKILL');
+      }
+    } catch {
+      // Ignore if already exited
+    }
+  }, 2000);
+  killTimer.unref();
+
   return true;
 }
 
-function isAuthorizedRelayRequest(providedHeader: string | undefined): boolean {
+function extractRelayToken(req: express.Request): string | undefined {
+  const relayHeader = req.header('x-relay-secret')?.trim();
+  if (relayHeader) return relayHeader;
+  const apiKeyHeader = req.header('x-api-key')?.trim();
+  if (apiKeyHeader) return apiKeyHeader;
+  const authHeader = req.header('authorization')?.trim();
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    return authHeader.replace(/^Bearer\s+/i, '').trim();
+  }
+  return undefined;
+}
+
+function isAuthorizedRelayRequest(providedToken: string | undefined): boolean {
   const expected = process.env.STREAM_RELAY_SECRET?.trim();
   if (!expected) return true;
-  if (!providedHeader) return false;
-  const a = Buffer.from(providedHeader, 'utf8');
+  if (!providedToken) return false;
+  const a = Buffer.from(providedToken, 'utf8');
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function parseFrameRate(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.includes('/')) return null;
+  const [numStr, denStr] = raw.split('/');
+  const num = Number(numStr);
+  const den = Number(denStr);
+  if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+  const fps = num / den;
+  return fps > 0 && fps <= 240 ? Number(fps.toFixed(2)) : null;
+}
+
+async function probeMediaStream(inputUrl: string): Promise<MediaProbeSummary | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputUrl],
+      { timeout: 9000, maxBuffer: 1024 * 1024 }
+    );
+
+    const parsed = JSON.parse(stdout) as {
+      format?: { bit_rate?: string };
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        pix_fmt?: string;
+        width?: number;
+        height?: number;
+        r_frame_rate?: string;
+        avg_frame_rate?: string;
+        bit_rate?: string;
+        sample_rate?: string;
+        channels?: number;
+      }>;
+    };
+
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const audioStream = streams.find((s) => s.codec_type === 'audio');
+
+    const rawBitrate = Number(videoStream?.bit_rate || parsed.format?.bit_rate || 0);
+    const bitrateKbps =
+      Number.isFinite(rawBitrate) && rawBitrate > 0 ? Math.round(rawBitrate / 1000) : null;
+
+    const sampleRateNum = Number(audioStream?.sample_rate || 0);
+
+    return {
+      videoCodec: videoStream?.codec_name?.toLowerCase() ?? null,
+      pixFmt: videoStream?.pix_fmt?.toLowerCase() ?? null,
+      width: typeof videoStream?.width === 'number' ? videoStream.width : null,
+      height: typeof videoStream?.height === 'number' ? videoStream.height : null,
+      fps:
+        parseFrameRate(videoStream?.avg_frame_rate) ??
+        parseFrameRate(videoStream?.r_frame_rate),
+      bitrateKbps,
+      audioCodec: audioStream?.codec_name?.toLowerCase() ?? null,
+      audioSampleRate:
+        Number.isFinite(sampleRateNum) && sampleRateNum > 0 ? sampleRateNum : null,
+      audioChannels: typeof audioStream?.channels === 'number' ? audioStream.channels : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildYoutubeFfmpegArgs(
+  inputUrl: string,
+  rtmpTarget: string,
+  probe: MediaProbeSummary | null,
+  preset: StreamQualityPreset
+): { args: string[]; videoMode: 'copy' | 'transcode'; audioMode: 'copy' | 'transcode' } {
+  const args: string[] = [
+    '-hide_banner',
+    '-loglevel',
+    'warning',
+    '-fflags',
+    '+genpts',
+    '-reconnect',
+    '1',
+    '-reconnect_streamed',
+    '1',
+    '-reconnect_delay_max',
+    '5',
+    '-re',
+    '-stream_loop',
+    '-1',
+    '-i',
+    inputUrl,
+  ];
+
+  // For 'auto', allow compatible H.264 sources up to 720p / 2500 kbps to pass through untouched.
+  // For explicit presets (480p, 720p, 1080p), copy only when the source already fits within target limits.
+  const copyMaxW = preset.mode === 'auto' ? 1280 : preset.maxWidth;
+  const copyMaxH = preset.mode === 'auto' ? 720 : preset.maxHeight;
+  const copyMaxBitrateKbps = preset.mode === 'auto' ? 2500 : Math.round(preset.maxrateKbps * 1.15);
+
+  const canCopyVideo = Boolean(
+    preset.smartCopy &&
+      probe &&
+      probe.videoCodec === 'h264' &&
+      probe.pixFmt === 'yuv420p' &&
+      probe.width !== null &&
+      probe.height !== null &&
+      probe.width > 0 &&
+      probe.height > 0 &&
+      probe.width <= copyMaxW &&
+      probe.height <= copyMaxH &&
+      probe.fps !== null &&
+      probe.fps <= 30.5 &&
+      probe.bitrateKbps !== null &&
+      probe.bitrateKbps <= copyMaxBitrateKbps
+  );
+
+  const canCopyAudio = Boolean(
+    canCopyVideo &&
+      probe &&
+      probe.audioCodec === 'aac' &&
+      probe.audioSampleRate === preset.audioSampleRate &&
+      probe.audioChannels === preset.audioChannels
+  );
+
+  if (canCopyVideo) {
+    args.push('-c:v', 'copy');
+  } else {
+    const targetW = preset.mode === 'auto' ? 854 : preset.maxWidth;
+    const targetH = preset.mode === 'auto' ? 480 : preset.maxHeight;
+    const gopSize = preset.fps * 2;
+    const scaleFilter =
+      `scale='min(${targetW},iw)':'min(${targetH},ih)':force_original_aspect_ratio=decrease,` +
+      `scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1`;
+
+    args.push(
+      '-vf',
+      scaleFilter,
+      '-r',
+      String(preset.fps),
+      '-c:v',
+      preset.encoder,
+      '-preset',
+      preset.preset,
+      '-tune',
+      'zerolatency',
+      '-b:v',
+      `${preset.videoBitrateKbps}k`,
+      '-maxrate',
+      `${preset.maxrateKbps}k`,
+      '-bufsize',
+      `${preset.bufsizeKbps}k`,
+      '-pix_fmt',
+      'yuv420p',
+      '-g',
+      String(gopSize),
+      '-keyint_min',
+      String(preset.fps),
+      '-sc_threshold',
+      '0'
+    );
+  }
+
+  if (canCopyAudio) {
+    args.push('-c:a', 'copy');
+  } else {
+    args.push(
+      '-af',
+      'aresample=async=1:first_pts=0',
+      '-c:a',
+      'aac',
+      '-b:a',
+      `${preset.audioBitrateKbps}k`,
+      '-ar',
+      String(preset.audioSampleRate),
+      '-ac',
+      String(preset.audioChannels)
+    );
+  }
+
+  args.push('-flvflags', 'no_duration_filesize', '-f', 'flv', rtmpTarget);
+
+  return {
+    args,
+    videoMode: canCopyVideo ? 'copy' : 'transcode',
+    audioMode: canCopyAudio ? 'copy' : 'transcode',
+  };
+}
+
+async function waitForFfmpegStartup(session: ActiveStreamSession, waitMs = 1800): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve(session.status !== 'error' && session.proc.exitCode === null);
+    }, waitMs);
+
+    const onEarlyFinish = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+
+    session.proc.once('exit', onEarlyFinish);
+    session.proc.once('error', onEarlyFinish);
+  });
 }
 
 async function startServer() {
@@ -52,6 +326,7 @@ async function startServer() {
       youtubeApiConfigured: Boolean(process.env.YOUTUBE_API_KEY?.trim()),
       driveApiConfigured: Boolean(process.env.GOOGLE_DRIVE_API_KEY?.trim()),
       ffmpegEnabled: process.env.ENABLE_SERVER_FFMPEG === 'true',
+      activeStreamsCount: activeStreams.size,
     });
   });
 
@@ -93,8 +368,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/stream/start', (req, res) => {
-    if (!isAuthorizedRelayRequest(req.header('x-relay-secret'))) {
+  app.post('/api/stream/start', async (req, res) => {
+    if (!isAuthorizedRelayRequest(extractRelayToken(req))) {
       res.status(401).json({ error: 'Akses relay tidak sah.' });
       return;
     }
@@ -102,6 +377,7 @@ async function startServer() {
     const driveUrl = typeof req.body?.driveUrl === 'string' ? req.body.driveUrl.trim() : '';
     const streamKey =
       typeof req.body?.streamKey === 'string' ? req.body.streamKey.trim() : '';
+    const qualityPreset = getStreamQualityPreset(req.body?.qualityMode);
     const sessionId =
       typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
         ? req.body.sessionId.trim().slice(0, 128)
@@ -118,76 +394,89 @@ async function startServer() {
       return;
     }
 
-    const { previewUrl, directDownloadUrl } = buildDriveUrls(fileId);
+    const { previewUrl } = buildDriveUrls(fileId);
 
     if (process.env.ENABLE_SERVER_FFMPEG === 'true') {
       stopSessionStream(sessionId);
 
       const driveApiKey = process.env.GOOGLE_DRIVE_API_KEY?.trim();
-      const inputUrl = driveApiKey
-        ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-            fileId
-          )}?alt=media&key=${encodeURIComponent(driveApiKey)}`
-        : directDownloadUrl;
-
+      const inputUrl = buildDriveFfmpegUrl(fileId, driveApiKey);
       const rtmpTarget = `rtmp://a.rtmp.youtube.com/live2/${encodeURIComponent(streamKey)}`;
+      const secretsToRedact = [streamKey, driveApiKey ?? '', process.env.STREAM_RELAY_SECRET?.trim() ?? ''];
+
+      const probe = await probeMediaStream(inputUrl);
+      const { args, videoMode, audioMode } = buildYoutubeFfmpegArgs(
+        inputUrl,
+        rtmpTarget,
+        probe,
+        qualityPreset
+      );
 
       try {
-        const proc = spawn(
-          'ffmpeg',
-          [
-            '-re',
-            '-stream_loop',
-            '-1',
-            '-i',
-            inputUrl,
-            '-c:v',
-            'libx264',
-            '-preset',
-            'veryfast',
-            '-maxrate',
-            '3000k',
-            '-bufsize',
-            '6000k',
-            '-pix_fmt',
-            'yuv420p',
-            '-g',
-            '60',
-            '-c:a',
-            'aac',
-            '-b:a',
-            '128k',
-            '-ar',
-            '44100',
-            '-f',
-            'flv',
-            rtmpTarget,
-          ],
-          { shell: false, stdio: 'ignore' }
-        );
+        const proc = spawn('ffmpeg', args, {
+          shell: false,
+          stdio: ['pipe', 'ignore', 'pipe'],
+        });
 
-        activeStreams.set(sessionId, proc);
-        proc.on('exit', () => {
-          if (activeStreams.get(sessionId) === proc) {
+        const session: ActiveStreamSession = {
+          proc,
+          status: 'starting',
+          lastError: '',
+          startedAt: new Date().toISOString(),
+        };
+        activeStreams.set(sessionId, session);
+
+        proc.stderr?.on('data', (chunk: Buffer) => {
+          const safeChunk = sanitizeFfmpegError(chunk.toString('utf8'), secretsToRedact);
+          if (safeChunk) {
+            session.lastError = safeChunk;
+          }
+        });
+
+        proc.on('exit', (code) => {
+          if (session.status !== 'stopped' && code !== 0 && code !== null) {
+            session.status = 'error';
+          }
+          if (activeStreams.get(sessionId) === session) {
             activeStreams.delete(sessionId);
           }
         });
-        proc.on('error', () => {
-          if (activeStreams.get(sessionId) === proc) {
+
+        proc.on('error', (err) => {
+          session.status = 'error';
+          session.lastError = sanitizeFfmpegError(err.message, secretsToRedact);
+          if (activeStreams.get(sessionId) === session) {
             activeStreams.delete(sessionId);
           }
         });
+
+        const healthyStart = await waitForFfmpegStartup(session);
+        if (!healthyStart) {
+          stopSessionStream(sessionId);
+          res.status(502).json({
+            error: session.lastError
+              ? `FFmpeg berhenti saat memulai siaran: ${session.lastError}`
+              : 'FFmpeg gagal terhubung ke YouTube atau video Google Drive tidak bisa diakses.',
+          });
+          return;
+        }
+
+        session.status = 'live';
 
         res.json({
           ok: true,
           relayActive: true,
           fileId,
           previewUrl,
-          startedAt: new Date().toISOString(),
-          message: 'Siaran langsung dikirim ke server YouTube.',
+          qualityMode: qualityPreset.mode,
+          videoMode,
+          audioMode,
+          startedAt: session.startedAt,
+          message: `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`,
         });
         return;
       } catch {
+        stopSessionStream(sessionId);
         res.status(500).json({ error: 'FFmpeg gagal dijalankan di server.' });
         return;
       }
@@ -198,13 +487,14 @@ async function startServer() {
       relayActive: false,
       fileId,
       previewUrl,
+      qualityMode: qualityPreset.mode,
       startedAt: new Date().toISOString(),
       message: 'Siaran aktif.',
     });
   });
 
   app.post('/api/stream/stop', (req, res) => {
-    if (!isAuthorizedRelayRequest(req.header('x-relay-secret'))) {
+    if (!isAuthorizedRelayRequest(extractRelayToken(req))) {
       res.status(401).json({ error: 'Akses relay tidak sah.' });
       return;
     }
@@ -214,12 +504,44 @@ async function startServer() {
         ? req.body.sessionId.trim().slice(0, 128)
         : 'default';
 
-    stopSessionStream(sessionId);
+    const stopped = stopSessionStream(sessionId);
 
     res.json({
       ok: true,
+      stopped,
       stoppedAt: new Date().toISOString(),
       message: 'Siaran dihentikan.',
+    });
+  });
+
+  app.get('/api/stream/health', (req, res) => {
+    const ffmpegEnabled = process.env.ENABLE_SERVER_FFMPEG === 'true';
+    if (!ffmpegEnabled) {
+      res.json({ ok: true, relayActive: false, alive: null, status: 'preview' });
+      return;
+    }
+
+    const rawSessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const sessionId = rawSessionId ? rawSessionId.slice(0, 128) : 'default';
+    const session = activeStreams.get(sessionId);
+
+    if (!session || session.proc.exitCode !== null || session.status === 'error' || session.status === 'stopped') {
+      res.json({
+        ok: true,
+        relayActive: true,
+        alive: false,
+        status: session?.status || 'stopped',
+        error: session?.lastError || 'Proses streaming FFmpeg berhenti atau terputus.',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      relayActive: true,
+      alive: true,
+      status: session.status,
+      error: null,
     });
   });
 
