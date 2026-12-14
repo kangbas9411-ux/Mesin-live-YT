@@ -225,7 +225,7 @@ export default function App() {
 
   // Elapsed live timer + automatic 2-minute cutoff for non-admin/non-subscribed users
   useEffect(() => {
-    if (!isLive) return;
+    if (!isLive || statusCode !== 'LIVE') return;
 
     const timer = window.setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
@@ -265,6 +265,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [
     isLive,
+    statusCode,
     isTrialExempt,
     firebaseUser,
     userDoc,
@@ -273,10 +274,11 @@ export default function App() {
     syncTrialProgress,
   ]);
 
-  // Monitor FFmpeg health while live so sudden disconnects never leave a fake LIVE badge
+  // Monitor FFmpeg health while live/preparing so disconnects never leave a fake LIVE badge
   useEffect(() => {
     if (!isLive || !relayActiveRef.current) return;
 
+    const pollIntervalMs = statusCode !== 'LIVE' ? 4000 : 10000;
     const healthTimer = window.setInterval(async () => {
       const params = new URLSearchParams({
         sessionId: firebaseUser?.uid || 'default',
@@ -290,6 +292,8 @@ export default function App() {
         if (!res.ok) return;
         const data = (await res.json()) as {
           alive?: boolean | null;
+          status?: string | null;
+          detail?: string | null;
           error?: string | null;
         };
         if (data.alive === false) {
@@ -305,16 +309,35 @@ export default function App() {
           if (!isTrialExempt && firebaseUser) {
             await syncTrialProgress(trialSecondsRef.current, false);
           }
+          return;
+        }
+
+        if (data.status === 'preparing') {
+          if (data.detail) {
+            setStatusDetail(data.detail);
+          }
+          return;
+        }
+
+        if (data.alive === true) {
+          if (statusCode !== 'LIVE') {
+            setStatusCode('LIVE');
+            setElapsedSeconds(0);
+            notify('Siaran langsung aktif ke YouTube.');
+          }
+          if (data.detail) {
+            setStatusDetail(data.detail);
+          }
         }
       } catch {
         // Ignore transient browser network hiccup
       }
-    }, 12000);
+    }, pollIntervalMs);
 
     return () => {
       window.clearInterval(healthTimer);
     };
-  }, [isLive, firebaseUser, isTrialExempt, notify, syncTrialProgress]);
+  }, [isLive, statusCode, firebaseUser, isTrialExempt, notify, syncTrialProgress]);
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
@@ -486,11 +509,12 @@ export default function App() {
       activeRelayStreamIdRef.current =
         typeof data.relayStreamId === 'string' && data.relayStreamId ? data.relayStreamId : null;
       relayActiveRef.current = Boolean(data.relayActive);
+      const isPreparing = data.streamStatus === 'preparing';
       setIsLive(true);
       setElapsedSeconds(0);
-      setStatusCode('LIVE');
+      setStatusCode(isPreparing ? 'MEMERIKSA' : 'LIVE');
       setStatusDetail(data.message || 'Siaran aktif.');
-      notify('Siaran dimulai.');
+      notify(isPreparing ? 'Mengunduh video ke server...' : 'Siaran dimulai.');
     } catch {
       setStatusCode('GAGAL');
       setStatusDetail('Gagal menghubungi endpoint mulai siaran.');

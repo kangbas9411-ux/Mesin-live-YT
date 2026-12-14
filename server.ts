@@ -204,11 +204,11 @@ function buildYoutubeFfmpegArgs(
     inputUrl,
   ];
 
-  // For 'auto', allow compatible H.264 sources up to 720p / 2500 kbps to pass through untouched.
+  // For 'auto', allow compatible H.264 sources up to 1080p / 6000 kbps to pass through untouched.
   // For explicit presets (480p, 720p, 1080p), copy only when the source already fits within target limits.
-  const copyMaxW = preset.mode === 'auto' ? 1280 : preset.maxWidth;
-  const copyMaxH = preset.mode === 'auto' ? 720 : preset.maxHeight;
-  const copyMaxBitrateKbps = preset.mode === 'auto' ? 2500 : Math.round(preset.maxrateKbps * 1.15);
+  const copyMaxW = preset.mode === 'auto' ? 1920 : preset.maxWidth;
+  const copyMaxH = preset.mode === 'auto' ? 1080 : preset.maxHeight;
+  const copyMaxBitrateKbps = preset.mode === 'auto' ? 6000 : Math.round(preset.maxrateKbps * 1.15);
 
   const canCopyVideo = Boolean(
     preset.smartCopy &&
@@ -222,7 +222,7 @@ function buildYoutubeFfmpegArgs(
       probe.width <= copyMaxW &&
       probe.height <= copyMaxH &&
       probe.fps !== null &&
-      probe.fps <= 30.5 &&
+      probe.fps <= 60.5 &&
       probe.bitrateKbps !== null &&
       probe.bitrateKbps <= copyMaxBitrateKbps
   );
@@ -231,15 +231,15 @@ function buildYoutubeFfmpegArgs(
     canCopyVideo &&
       probe &&
       probe.audioCodec === 'aac' &&
-      probe.audioSampleRate === preset.audioSampleRate &&
+      (probe.audioSampleRate === 44100 || probe.audioSampleRate === 48000) &&
       probe.audioChannels === preset.audioChannels
   );
 
   if (canCopyVideo) {
     args.push('-c:v', 'copy');
   } else {
-    const targetW = preset.mode === 'auto' ? 854 : preset.maxWidth;
-    const targetH = preset.mode === 'auto' ? 480 : preset.maxHeight;
+    const targetW = preset.mode === 'auto' ? 1280 : preset.maxWidth;
+    const targetH = preset.mode === 'auto' ? 720 : preset.maxHeight;
     const gopSize = preset.fps * 2;
     const scaleFilter =
       `scale='min(${targetW},iw)':'min(${targetH},ih)':force_original_aspect_ratio=decrease,` +

@@ -182,8 +182,8 @@ export function ControlPanel({
           disabled={isLive}
           className="w-full min-h-[44px] px-3.5 py-2 text-xs sm:text-sm bg-[#090F1C] border border-slate-500 rounded-xl text-white focus:outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-500/35 disabled:bg-[#0D1526] disabled:text-slate-300"
         >
-          <option value="auto">Otomatis (Jaga Kualitas Asli / Ringan Stabil)</option>
-          <option value="480p">480p Ringan &amp; Stabil (854x480 · 25 FPS · 1000 kbps)</option>
+          <option value="auto">Otomatis Adaptif (Pertahankan Kualitas Asli)</option>
+          <option value="480p">480p Ringan &amp; Hemat Upload (854x480 · 25 FPS · 1000 kbps)</option>
           <option value="720p">720p HD (1280x720 · 30 FPS · 2500 kbps)</option>
           <option value="1080p">1080p Full HD (1920x1080 · 30 FPS · 4500 kbps)</option>
         </select>

@@ -82,6 +82,10 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             streamKey,
             sourceType: 'url',
             sourceUrl,
+            fileId,
+            sessionId,
+            autoDownload: true,
+            replaceExisting: true,
             loop: true,
             qualityMode: qualityPreset.mode,
             resolution: qualityPreset.resolution,
@@ -97,7 +101,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             copyCodec: qualityPreset.smartCopy,
             smartCopy: qualityPreset.smartCopy,
           }),
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(20000),
         });
 
         if (relayRes.status === 404) {
@@ -122,7 +126,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         const relayData = (await relayRes.json().catch(() => ({}))) as {
           ok?: boolean;
           error?: string;
-          stream?: { id?: string; startedAt?: string };
+          stream?: { id?: string; startedAt?: string; status?: string };
         };
 
         if (!relayRes.ok) {
@@ -147,8 +151,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         }
 
         const relayStreamId = sanitizeRelayStreamId(relayData?.stream?.id);
+        let streamStatus = relayData?.stream?.status || 'live';
+        let startMessage = `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`;
+
         if (relayStreamId) {
-          await new Promise((resolve) => setTimeout(resolve, 1400));
+          await new Promise((resolve) => setTimeout(resolve, 1600));
           try {
             const verifyRes = await fetch(`${relayBase}/api/streams`, {
               method: 'GET',
@@ -157,17 +164,27 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             });
             if (verifyRes.ok) {
               const verifyJson = (await verifyRes.json()) as {
-                streams?: Array<{ id?: string; status?: string }>;
+                streams?: Array<{ id?: string; status?: string; lastLog?: string; error?: string }>;
               };
               const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
               if (matched && matched.status === 'error') {
                 return Response.json(
                   {
                     error:
+                      matched.error ||
+                      matched.lastLog ||
                       'Proses FFmpeg langsung berhenti sesaat setelah dimulai. Periksa kembali akses publik Google Drive dan Stream Key YouTube Anda.',
                   },
                   { status: 502 }
                 );
+              }
+              if (matched?.status === 'preparing') {
+                streamStatus = 'preparing';
+                startMessage =
+                  matched.lastLog ||
+                  'Mengunduh video Google Drive ke server agar siaran stabil tanpa putus...';
+              } else if (matched?.status) {
+                streamStatus = matched.status;
               }
             }
           } catch {
@@ -179,11 +196,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           ok: true,
           relayActive: true,
           relayStreamId,
+          streamStatus,
           fileId,
           previewUrl,
           qualityMode: qualityPreset.mode,
           startedAt: relayData?.stream?.startedAt || new Date().toISOString(),
-          message: `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`,
+          message: startMessage,
         });
       }
     }

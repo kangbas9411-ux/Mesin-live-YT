@@ -76,6 +76,7 @@ export default {
       let relayAuthValid: boolean | null = null;
       let relayStatusCode: number | null = null;
       let relayError: string | null = null;
+      let relaySystem: Record<string, unknown> | null = null;
 
       if (relayBase) {
         try {
@@ -97,6 +98,7 @@ export default {
                 ok?: boolean;
                 ffmpeg?: { available?: boolean };
                 authRequired?: boolean;
+                system?: Record<string, unknown>;
               };
               relayReachable = Boolean(healthData?.ok ?? true);
               relayFfmpegAvailable =
@@ -107,6 +109,7 @@ export default {
                 typeof healthData?.authRequired === 'boolean'
                   ? healthData.authRequired
                   : null;
+              relaySystem = healthData?.system ?? null;
 
               if (relayReachable) {
                 try {
@@ -145,6 +148,7 @@ export default {
         relayAuthValid,
         relayStatusCode,
         relayError,
+        relaySystem,
       });
     }
 
@@ -234,6 +238,10 @@ export default {
               streamKey,
               sourceType: 'url',
               sourceUrl,
+              fileId,
+              sessionId,
+              autoDownload: true,
+              replaceExisting: true,
               loop: true,
               qualityMode: qualityPreset.mode,
               resolution: qualityPreset.resolution,
@@ -249,7 +257,7 @@ export default {
               copyCodec: qualityPreset.smartCopy,
               smartCopy: qualityPreset.smartCopy,
             }),
-            signal: AbortSignal.timeout(15000),
+            signal: AbortSignal.timeout(20000),
           });
 
           if (relayRes.status === 404) {
@@ -297,10 +305,12 @@ export default {
           }
 
           const relayStreamId = sanitizeRelayStreamId(relayData?.stream?.id);
+          let streamStatus = relayData?.stream?.status || 'live';
+          let startMessage = `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`;
 
           // Verify FFmpeg did not immediately exit with an error right after spawn
           if (relayStreamId) {
-            await new Promise((resolve) => setTimeout(resolve, 1400));
+            await new Promise((resolve) => setTimeout(resolve, 1600));
             try {
               const verifyRes = await fetch(`${relayBase}/api/streams`, {
                 method: 'GET',
@@ -309,17 +319,32 @@ export default {
               });
               if (verifyRes.ok) {
                 const verifyJson = (await verifyRes.json()) as {
-                  streams?: Array<{ id?: string; status?: string }>;
+                  streams?: Array<{
+                    id?: string;
+                    status?: string;
+                    lastLog?: string;
+                    error?: string;
+                  }>;
                 };
                 const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
                 if (matched && matched.status === 'error') {
                   return Response.json(
                     {
                       error:
+                        matched.error ||
+                        matched.lastLog ||
                         'Proses FFmpeg langsung berhenti sesaat setelah dimulai. Periksa kembali akses publik Google Drive dan Stream Key YouTube Anda.',
                     },
                     { status: 502 }
                   );
+                }
+                if (matched?.status === 'preparing') {
+                  streamStatus = 'preparing';
+                  startMessage =
+                    matched.lastLog ||
+                    'Mengunduh video Google Drive ke server agar siaran stabil tanpa putus...';
+                } else if (matched?.status) {
+                  streamStatus = matched.status;
                 }
               }
             } catch {
@@ -331,11 +356,12 @@ export default {
             ok: true,
             relayActive: true,
             relayStreamId,
+            streamStatus,
             fileId,
             previewUrl,
             qualityMode: qualityPreset.mode,
             startedAt: relayData?.stream?.startedAt || new Date().toISOString(),
-            message: `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`,
+            message: startMessage,
           });
         }
 
@@ -454,7 +480,23 @@ export default {
           return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
         }
         const verifyJson = (await verifyRes.json()) as {
-          streams?: Array<{ id?: string; status?: string; error?: string; lastError?: string }>;
+          streams?: Array<{
+            id?: string;
+            status?: string;
+            resolution?: string;
+            fps?: number;
+            error?: string;
+            lastLog?: string;
+            lastError?: string;
+            metrics?: {
+              frame?: number | null;
+              fps?: number | null;
+              bitrateKbps?: number | null;
+              speed?: number | null;
+              speedOk?: boolean | null;
+              videoMode?: string | null;
+            };
+          }>;
         };
         const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
         if (!matched || matched.status === 'error' || matched.status === 'stopped') {
@@ -466,14 +508,47 @@ export default {
             error:
               matched?.error ||
               matched?.lastError ||
+              matched?.lastLog ||
               'Proses FFmpeg terputus atau berhenti di server relay.',
           });
         }
+
+        if (matched.status === 'preparing') {
+          return Response.json({
+            ok: true,
+            relayActive: true,
+            alive: true,
+            status: 'preparing',
+            detail:
+              matched.lastLog ||
+              'Mengunduh & memeriksa file video Google Drive di server Windows 10...',
+            error: null,
+          });
+        }
+
+        let detail: string | null = null;
+        const m = matched.metrics;
+        if (m && typeof m.speed === 'number') {
+          const speedLabel = `${m.speed.toFixed(2)}x`;
+          const bitratePart =
+            typeof m.bitrateKbps === 'number' && m.bitrateKbps > 0
+              ? ` · ${Math.round(m.bitrateKbps)} kbps`
+              : '';
+          const modePart = m.videoMode === 'copy' ? 'Asli (Direct Copy)' : matched.resolution || 'Adaptif';
+          if (m.speed < 0.9) {
+            detail = `Peringatan kecepatan encoding lambat (${speedLabel}${bitratePart}). Jika YouTube buffering, pilih 720p atau 480p.`;
+          } else {
+            detail = `LIVE stabil · ${modePart}${bitratePart} · speed ${speedLabel}`;
+          }
+        }
+
         return Response.json({
           ok: true,
           relayActive: true,
           alive: true,
-          status: matched.status || 'running',
+          status: matched.status || 'live',
+          detail,
+          metrics: m ?? null,
           error: null,
         });
       } catch {
