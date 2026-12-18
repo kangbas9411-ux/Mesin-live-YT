@@ -312,7 +312,7 @@ export default function App() {
           return;
         }
 
-        if (data.status === 'preparing') {
+        if (data.status === 'preparing' || data.status === 'connecting') {
           if (data.detail) {
             setStatusDetail(data.detail);
           }
@@ -509,12 +509,13 @@ export default function App() {
       activeRelayStreamIdRef.current =
         typeof data.relayStreamId === 'string' && data.relayStreamId ? data.relayStreamId : null;
       relayActiveRef.current = Boolean(data.relayActive);
-      const isPreparing = data.streamStatus === 'preparing';
+      const isPreparing =
+        data.streamStatus === 'preparing' || data.streamStatus === 'connecting';
       setIsLive(true);
       setElapsedSeconds(0);
       setStatusCode(isPreparing ? 'MEMERIKSA' : 'LIVE');
       setStatusDetail(data.message || 'Siaran aktif.');
-      notify(isPreparing ? 'Mengunduh video ke server...' : 'Siaran dimulai.');
+      notify(isPreparing ? 'Menyiapkan video & koneksi YouTube...' : 'Siaran dimulai.');
     } catch {
       setStatusCode('GAGAL');
       setStatusDetail('Gagal menghubungi endpoint mulai siaran.');
@@ -721,8 +722,8 @@ export default function App() {
             onNotify={notify}
           />
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start">
-            <div className="lg:col-span-7 min-w-0 lg:sticky lg:top-20">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 md:gap-5 lg:gap-6 items-start">
+            <div className="md:col-span-7 min-w-0 md:sticky md:top-20">
               <PreviewPanel
                 driveResult={driveResult}
                 testingLink={testingLink}
@@ -730,7 +731,7 @@ export default function App() {
               />
             </div>
 
-            <div className="lg:col-span-5 min-w-0">
+            <div className="md:col-span-5 min-w-0">
               <ControlPanel
                 driveUrl={driveUrl}
                 onChangeDriveUrl={(v) => {

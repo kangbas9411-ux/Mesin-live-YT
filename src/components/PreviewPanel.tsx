@@ -93,7 +93,7 @@ export function PreviewPanel({
 
       {/* File Metadata & Actions (tanpa RTMP/FFmpeg) */}
       {driveResult && (
-        <div className="px-5 py-4 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="px-5 py-4 border-t border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
             <span>
               ID: <span className="font-mono text-slate-100">{driveResult.fileId}</span>

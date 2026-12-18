@@ -178,11 +178,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   { status: 502 }
                 );
               }
-              if (matched?.status === 'preparing') {
-                streamStatus = 'preparing';
+              if (matched?.status === 'preparing' || matched?.status === 'connecting') {
+                streamStatus = matched.status;
                 startMessage =
                   matched.lastLog ||
-                  'Mengunduh video Google Drive ke server agar siaran stabil tanpa putus...';
+                  (matched.status === 'connecting'
+                    ? 'Menghubungkan aliran FFmpeg ke server YouTube Live...'
+                    : 'Mengunduh video Google Drive ke server agar siaran stabil tanpa putus...');
               } else if (matched?.status) {
                 streamStatus = matched.status;
               }

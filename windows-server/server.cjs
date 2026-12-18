@@ -1,11 +1,14 @@
 /**
  * KangBas Local YouTube Live Streaming Server (Windows 10)
- * Versi upgrade:
- * - Download & cache file Google Drive ke folder videos/ sebelum streaming
- * - Inspeksi source via ffprobe + smart copy (-c:v copy) tanpa re-encode sia-sia
- * - Kualitas adaptif (Asli / 720p / 1080p / 480p) berdasarkan CPU, RAM, & upload
- * - Pemantauan metrik FFmpeg real-time (frame, fps, bitrate aktual, speed, error)
- * - Pencegahan proses ffmpeg.exe ganda & auto-reconnect RTMP
+ * Versi 4 — Stabilitas Koneksi RTMP/RTMPS, Diagnostik I/O, Pemulihan Listrik Padam & Adaptive Bitrate
+ *
+ * Perbaikan utama v4:
+ * - Menghapus opsi -rw_timeout di output RTMP yang memicu kegagalan/abort antar-build FFmpeg
+ * - Pre-flight DNS IPv4 + uji TCP RTMP sebelum spawn FFmpeg & failover otomatis ke backup/RTMPS (port 443)
+ * - Pengawasan stall FFmpeg berbasis -progress pipe:1 (tidak pernah menyalakan status LIVE palsu sebelum frame terkirim)
+ * - Klasifikasi error stderr lengkap (tidak menimpa penyebab asli dengan baris "Error opening output files: I/O error")
+ * - Verifikasi ukuran & integritas file cache pasca listrik padam (.meta.json + ffprobe + cek ruang disk)
+ * - Reconnect cerdas dengan stepped backoff (5s -> 10s -> 20s, maks 3x) & reset setelah stabil >= 60 detik
  */
 
 require('dotenv').config();
@@ -16,6 +19,8 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
+const dns = require('dns');
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
@@ -34,6 +39,7 @@ const DEFAULT_AUDIO_BITRATE = Number(process.env.DEFAULT_AUDIO_BITRATE_KBPS || 1
 const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB || 2048);
 const ENV_MAX_UPLOAD_KBPS = Number(process.env.MAX_UPLOAD_KBPS || 0);
 const MAX_CACHED_DRIVE_FILES = Number(process.env.MAX_CACHED_DRIVE_FILES || 5);
+const MIN_FREE_DISK_MB = Number(process.env.MIN_FREE_DISK_MB || 300);
 
 const VIDEOS_DIR = path.resolve(process.env.VIDEOS_DIR || path.join(__dirname, 'videos'));
 const LOGS_DIR = path.resolve(process.env.LOGS_DIR || path.join(__dirname, 'logs'));
@@ -44,6 +50,35 @@ for (const dir of [VIDEOS_DIR, LOGS_DIR]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }
+
+// Bersihkan file sementara (.part) & cache 0-byte sisa mati lampu sebelum server melayani request
+function cleanupStalePartFiles() {
+  try {
+    for (const name of fs.readdirSync(VIDEOS_DIR)) {
+      const fullPath = path.join(VIDEOS_DIR, name);
+      if (name.endsWith('.part')) {
+        try {
+          fs.unlinkSync(fullPath);
+        } catch {
+          // Abaikan bila masih terkunci
+        }
+      } else if (name.startsWith('gdrive_') && ALLOWED_VIDEO_EXT.has(path.extname(name).toLowerCase())) {
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.size < 65536) {
+            fs.unlinkSync(fullPath);
+            try { fs.unlinkSync(fullPath + '.meta.json'); } catch {}
+          }
+        } catch {
+          // Abaikan
+        }
+      }
+    }
+  } catch {
+    // Abaikan
+  }
+}
+cleanupStalePartFiles();
 
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')
@@ -95,7 +130,7 @@ const upload = multer({
   },
 });
 
-/** Map stream aktif: id -> entry */
+/** Map stream aktif/riwayat terbaru: id -> entry */
 const activeStreams = new Map();
 let cachedUploadCheck = { kbps: null, testedAt: 0 };
 
@@ -107,7 +142,7 @@ function maskSecret(text, secrets) {
       out = out.split(String(s)).join('***SECRET***');
     }
   }
-  out = out.replace(/rtmp:\/\/[^\s]+/gi, 'rtmp://a.rtmp.youtube.com/live2/***STREAM_KEY***');
+  out = out.replace(/rtmps?:\/\/[^\s]+/gi, 'rtmp://a.rtmp.youtube.com/live2/***STREAM_KEY***');
   return out;
 }
 
@@ -126,7 +161,7 @@ function appendStreamLog(entry, line, secretsToMask) {
   if (!clean) return;
   const formatted = '[' + new Date().toLocaleTimeString('id-ID') + '] ' + clean;
   entry.logs.push(formatted);
-  if (entry.logs.length > 100) {
+  if (entry.logs.length > 160) {
     entry.logs.shift();
   }
   writePersistentLog(`[${entry.id}] ${formatted}`);
@@ -159,6 +194,10 @@ function isValidRtmpBase(rawUrl) {
   }
 }
 
+function isValidYoutubeStreamKey(rawKey) {
+  return /^[a-zA-Z0-9._-]{4,200}$/.test(String(rawKey || '').trim());
+}
+
 function safeCompareSecret(provided, expected) {
   const bufA = Buffer.from(String(provided || ''), 'utf8');
   const bufB = Buffer.from(String(expected || ''), 'utf8');
@@ -187,6 +226,23 @@ function requireAuth(req, res, next) {
   return next();
 }
 
+function getDiskSpaceStats(targetDir = VIDEOS_DIR) {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const stat = fs.statfsSync(targetDir);
+      const freeBytes = Number(stat.bavail) * Number(stat.bsize);
+      const totalBytes = Number(stat.blocks) * Number(stat.bsize);
+      return {
+        freeMb: Math.round(freeBytes / (1024 * 1024)),
+        totalMb: Math.round(totalBytes / (1024 * 1024)),
+      };
+    }
+  } catch {
+    // Abaikan bila OS/Node versi lama tidak mendukung statfsSync
+  }
+  return { freeMb: null, totalMb: null };
+}
+
 function checkFfmpegVersion() {
   return new Promise((resolve) => {
     execFile('ffmpeg', ['-version'], { timeout: 5000, windowsHide: true }, (err, stdout) => {
@@ -199,7 +255,7 @@ function checkFfmpegVersion() {
   });
 }
 
-function sampleCpuPercent(durationMs = 200) {
+function sampleCpuPercent(durationMs = 220) {
   return new Promise((resolve) => {
     const start = os.cpus();
     setTimeout(() => {
@@ -246,6 +302,8 @@ async function getSystemStats() {
   const freeRamMb = Math.round(os.freemem() / (1024 * 1024));
   const usedRamMb = Math.max(0, totalRamMb - freeRamMb);
   const ffmpegPids = await listWindowsFfmpegPids();
+  const uploadKbps = cachedUploadCheck.kbps;
+  const disk = getDiskSpaceStats(VIDEOS_DIR);
 
   return {
     cpuCores: os.cpus().length,
@@ -254,10 +312,91 @@ async function getSystemStats() {
     ramUsedMb: usedRamMb,
     ramFreeMb: freeRamMb,
     ramUsedPercent: totalRamMb > 0 ? Math.round((usedRamMb / totalRamMb) * 100) : 0,
+    diskFreeMb: disk.freeMb,
+    diskTotalMb: disk.totalMb,
     ffmpegProcessCount: ffmpegPids.length,
     ffmpegPids,
-    uploadKbps: cachedUploadCheck.kbps,
+    uploadKbps,
+    uploadMbps: uploadKbps ? Number((uploadKbps / 1000).toFixed(2)) : null,
   };
+}
+
+function buildRtmpCandidateBases(primaryBase) {
+  const cleanPrimary = String(primaryBase || DEFAULT_RTMP_URL).trim().replace(/\/+$/, '');
+  const list = [cleanPrimary];
+  if (cleanPrimary.includes('a.rtmp.youtube.com')) {
+    list.push('rtmp://b.rtmp.youtube.com/live2?backup=1');
+    list.push('rtmps://a.rtmps.youtube.com:443/live2');
+  } else if (cleanPrimary.startsWith('rtmp://')) {
+    list.push('rtmps://a.rtmps.youtube.com:443/live2');
+  }
+  return Array.from(new Set(list));
+}
+
+function buildRtmpTargetUrl(baseUrl, streamKey) {
+  const cleanKey = encodeURIComponent(String(streamKey).trim());
+  const raw = String(baseUrl || DEFAULT_RTMP_URL).trim();
+  const qIndex = raw.indexOf('?');
+  if (qIndex === -1) {
+    return raw.replace(/\/+$/, '') + '/' + cleanKey;
+  }
+  const basePath = raw.slice(0, qIndex).replace(/\/+$/, '');
+  const queryPart = raw.slice(qIndex);
+  return basePath + '/' + cleanKey + queryPart;
+}
+
+function testTcpEndpoint(rtmpBaseUrl, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(rtmpBaseUrl);
+    } catch {
+      return resolve({ ok: false, baseUrl: rtmpBaseUrl, reason: 'URL RTMP tidak valid' });
+    }
+    const host = parsed.hostname;
+    const defaultPort = parsed.protocol === 'rtmps:' ? 443 : 1935;
+    const port = parsed.port ? Number(parsed.port) : defaultPort;
+
+    // Paksa resolusi IPv4 terlebih dahulu agar tidak nyangkut di rute IPv6 Windows yang putus pasca mati lampu
+    dns.lookup(host, { family: 4 }, (dnsErr, ipv4Address) => {
+      const targetHost = !dnsErr && ipv4Address ? ipv4Address : host;
+      const started = Date.now();
+      const socket = net.createConnection({ host: targetHost, port });
+      let settled = false;
+
+      const finish = (ok, reason) => {
+        if (settled) return;
+        settled = true;
+        try { socket.destroy(); } catch {}
+        resolve({
+          ok,
+          baseUrl: rtmpBaseUrl,
+          host,
+          resolvedIp: ipv4Address || null,
+          port,
+          latencyMs: Date.now() - started,
+          reason: reason || null,
+        });
+      };
+
+      socket.setTimeout(timeoutMs);
+      socket.on('connect', () => finish(true, null));
+      socket.on('timeout', () => finish(false, `Timeout menghubungi ${host}:${port} (>${timeoutMs}ms)`));
+      socket.on('error', (err) => finish(false, `${err.code || 'NET_ERR'}: ${err.message}`));
+    });
+  });
+}
+
+async function selectReachableRtmpBase(candidates) {
+  const results = [];
+  for (const base of candidates) {
+    const check = await testTcpEndpoint(base, 4500);
+    results.push(check);
+    if (check.ok) {
+      return { selectedBase: base, check, results };
+    }
+  }
+  return { selectedBase: null, check: results[0] || null, results };
 }
 
 function measureUploadSpeedKbps(forceRefresh = false) {
@@ -270,24 +409,31 @@ function measureUploadSpeedKbps(forceRefresh = false) {
     return Promise.resolve(cachedUploadCheck.kbps);
   }
 
+  const hasActiveLive = Array.from(activeStreams.values()).some(
+    (s) => s.status === 'live' || s.status === 'connecting'
+  );
+  if (hasActiveLive && cachedUploadCheck.kbps && !forceRefresh) {
+    return Promise.resolve(cachedUploadCheck.kbps);
+  }
+
   return new Promise((resolve) => {
-    const payload = Buffer.alloc(512 * 1024, 0x61); // 512 KB lightweight probe
+    const payload = Buffer.alloc(1024 * 1024, 0x61);
     const startMs = Date.now();
     const req = https.request(
       'https://speed.cloudflare.com/__up',
       {
         method: 'POST',
-        timeout: 6000,
+        timeout: 8000,
         headers: {
           'Content-Type': 'application/octet-stream',
           'Content-Length': payload.length,
-          'User-Agent': 'KangBasServer/2.0',
+          'User-Agent': 'KangBasServer/4.0',
         },
       },
       (res) => {
         res.resume();
         res.on('end', () => {
-          const elapsedSec = Math.max(0.05, (Date.now() - startMs) / 1000);
+          const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
           const kbps = Math.round((payload.length * 8) / 1000 / elapsedSec);
           cachedUploadCheck = { kbps, testedAt: Date.now() };
           resolve(kbps);
@@ -320,7 +466,7 @@ function probeMediaFile(inputTarget) {
   return new Promise((resolve) => {
     execFile(
       'ffprobe',
-      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputTarget],
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', inputTarget],
       { timeout: 12000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
       (err, stdout) => {
         if (err || !stdout) return resolve(null);
@@ -356,6 +502,34 @@ function probeMediaFile(inputTarget) {
   });
 }
 
+function readCacheMeta(filePath) {
+  try {
+    const metaPath = filePath + '.meta.json';
+    if (!fs.existsSync(metaPath)) return null;
+    return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeCacheMeta(filePath, sizeBytes) {
+  try {
+    const metaPath = filePath + '.meta.json';
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({ sizeBytes, downloadedAt: new Date().toISOString() }),
+      'utf8'
+    );
+  } catch {
+    // Abaikan gagal tulis metadata ringan
+  }
+}
+
+function removeCachedVideoWithMeta(filePath) {
+  try { fs.unlinkSync(filePath); } catch {}
+  try { fs.unlinkSync(filePath + '.meta.json'); } catch {}
+}
+
 function extractDriveFileIdFromUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl));
@@ -387,6 +561,7 @@ function cleanupOldDriveCache(exceptPath) {
   try {
     const inUsePaths = new Set(
       Array.from(activeStreams.values())
+        .filter((s) => ['preparing', 'connecting', 'live'].includes(s.status))
         .map((s) => s.localFilePath)
         .filter(Boolean)
     );
@@ -408,11 +583,7 @@ function cleanupOldDriveCache(exceptPath) {
       const isTooOld = now - item.mtimeMs > 24 * 60 * 60 * 1000;
       const exceedsQuota = index >= MAX_CACHED_DRIVE_FILES;
       if (isTooOld || exceedsQuota) {
-        try {
-          fs.unlinkSync(item.fullPath);
-        } catch {
-          // Abaikan file yang sedang terkunci
-        }
+        removeCachedVideoWithMeta(item.fullPath);
       }
     });
   } catch {
@@ -422,7 +593,7 @@ function cleanupOldDriveCache(exceptPath) {
 
 function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secretsToMask = []) {
   return new Promise((resolve, reject) => {
-    if (entry.status === 'stopped') {
+    if (entry.manualStop || entry.status === 'stopped') {
       return reject(new Error('Dihentikan oleh pengguna saat mengunduh.'));
     }
     if (redirectDepth > 8) {
@@ -434,9 +605,9 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
     const req = client.get(
       urlString,
       {
-        timeout: 30000,
+        timeout: 45000,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) KangBasServer/2.0',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) KangBasServer/4.0',
         },
       },
       (res) => {
@@ -450,7 +621,11 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
 
         if (res.statusCode !== 200) {
           res.resume();
-          return reject(new Error(`Gagal mengunduh file sumber (HTTP ${res.statusCode}). Pastikan link Google Drive publik.`));
+          return reject(
+            new Error(
+              `Gagal mengunduh video dari Google Drive (HTTP ${res.statusCode}). Pastikan link diatur ke "Siapa saja yang memiliki link - Viewer".`
+            )
+          );
         }
 
         const contentType = String(res.headers['content-type'] || '').toLowerCase();
@@ -458,7 +633,7 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
           let html = '';
           res.setEncoding('utf8');
           res.on('data', (chunk) => {
-            if (html.length < 200000) html += chunk;
+            if (html.length < 250000) html += chunk;
           });
           res.on('end', () => {
             if (/id="download-form"|confirm=/i.test(html)) {
@@ -467,23 +642,47 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
                 .then(resolve)
                 .catch(reject);
             } else {
-              reject(new Error('Google Drive mengembalikan halaman HTML, bukan file video. Pastikan akses link diatur ke "Siapa saja yang memiliki link - Viewer".'));
+              reject(
+                new Error(
+                  'Google Drive mengembalikan halaman HTML (bukan video). Pastikan file tidak dibatasi atau melebihi kuota unduhan Google Drive.'
+                )
+              );
             }
           });
           return;
         }
 
         const totalBytes = Number(res.headers['content-length'] || 0);
+        const disk = getDiskSpaceStats(VIDEOS_DIR);
+        if (disk.freeMb !== null) {
+          const neededMb = totalBytes > 0 ? Math.ceil(totalBytes / (1024 * 1024)) + 150 : MIN_FREE_DISK_MB;
+          if (disk.freeMb < neededMb) {
+            res.resume();
+            return reject(
+              new Error(
+                `Ruang disk di folder videos/ tidak cukup (tersisa ${disk.freeMb} MB, butuh minimal ${neededMb} MB). Kosongkan ruang hardisk atau hapus video cache lama.`
+              )
+            );
+          }
+        }
+
         const tempPath = destPath + '.part';
+        try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
         const fileStream = fs.createWriteStream(tempPath);
         entry.downloadStream = res;
 
         let downloadedBytes = 0;
         let lastLoggedPct = -10;
         let lastLogTime = 0;
+        let streamAborted = false;
+
+        res.on('aborted', () => {
+          streamAborted = true;
+        });
 
         res.on('data', (chunk) => {
-          if (entry.status === 'stopped') {
+          if (entry.manualStop || entry.status === 'stopped') {
+            streamAborted = true;
             req.destroy();
             fileStream.destroy();
             return;
@@ -497,7 +696,12 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
             if (pct - lastLoggedPct >= 10 || now - lastLogTime > 4000) {
               lastLoggedPct = pct;
               lastLogTime = now;
-              appendStreamLog(entry, `Mengunduh video Google Drive ke server (${pct}% · ${mb} MB)...`, secretsToMask);
+              const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+              appendStreamLog(
+                entry,
+                `Mengunduh video Google Drive ke server (${pct}% · ${mb}/${totalMb} MB)...`,
+                secretsToMask
+              );
             }
           } else if (now - lastLogTime > 4000) {
             lastLogTime = now;
@@ -507,16 +711,34 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
 
         res.pipe(fileStream);
 
-        fileStream.on('finish', () => {
+        fileStream.on('close', () => {
           entry.downloadStream = null;
-          if (entry.status === 'stopped') {
+          if (entry.manualStop || entry.status === 'stopped' || streamAborted) {
             try { fs.unlinkSync(tempPath); } catch {}
-            return reject(new Error('Dihentikan oleh pengguna.'));
+            return reject(new Error('Unduhan Google Drive terhenti sebelum selesai.'));
+          }
+          if (totalBytes > 0 && downloadedBytes < totalBytes) {
+            try { fs.unlinkSync(tempPath); } catch {}
+            return reject(
+              new Error(
+                `File unduhan tidak lengkap (${downloadedBytes}/${totalBytes} byte). Koneksi ke Google Drive terputus di tengah jalan.`
+              )
+            );
+          }
+          if (downloadedBytes < 65536) {
+            try { fs.unlinkSync(tempPath); } catch {}
+            return reject(new Error('Ukuran file hasil unduhan terlalu kecil (< 64 KB) atau bukan video valid.'));
           }
           try {
+            if (fs.existsSync(destPath)) {
+              fs.unlinkSync(destPath);
+            }
             fs.renameSync(tempPath, destPath);
+            writeCacheMeta(destPath, downloadedBytes);
+            entry.downloadProgress = 100;
             resolve(destPath);
           } catch (err) {
+            try { fs.unlinkSync(tempPath); } catch {}
             reject(err);
           }
         });
@@ -540,155 +762,184 @@ function downloadHttpToFile(urlString, destPath, entry, redirectDepth = 0, secre
   });
 }
 
-async function resolveAdaptiveProfile(reqOptions, probe, systemStats, entry, secretsToMask) {
-  const mode = ['auto', '480p', '720p', '1080p'].includes(reqOptions.qualityMode)
-    ? reqOptions.qualityMode
-    : 'auto';
-
+function buildAdaptiveLadder(probe, systemStats, requestedMode) {
+  const cpuCores = systemStats.cpuCores || 2;
   const uploadKbps = systemStats.uploadKbps;
-  // Sisakan ~25% headroom upload agar pengiriman RTMP tidak drop saat ada fluktuasi jaringan
   const safeUploadBudgetKbps =
-    uploadKbps && uploadKbps > 0 ? Math.round(uploadKbps * 0.75) : null;
+    uploadKbps && uploadKbps > 0 ? Math.round(uploadKbps * 0.62) : 3500;
 
-  const sourceW = probe?.width || null;
-  const sourceH = probe?.height || null;
-  const sourceFps = probe?.fps || null;
+  const sourceW = probe?.width || 1280;
+  const sourceH = probe?.height || 720;
+  const sourceFps = probe?.fps || 30;
   const sourceBitrate = probe?.bitrateKbps || null;
 
-  let targetMaxW = 1920;
-  let targetMaxH = 1080;
-  let targetFps = 30;
-  let targetBitrateKbps = 2500;
-  let targetAudioKbps = 128;
-
-  if (mode === '480p') {
-    targetMaxW = 854;
-    targetMaxH = 480;
-    targetFps = 25;
-    targetBitrateKbps = Number(reqOptions.videoBitrateKbps) || 1000;
-    targetAudioKbps = Number(reqOptions.audioBitrateKbps) || 96;
-  } else if (mode === '720p') {
-    targetMaxW = 1280;
-    targetMaxH = 720;
-    targetFps = Number(reqOptions.fps) === 25 ? 25 : 30;
-    targetBitrateKbps = Number(reqOptions.videoBitrateKbps) || 2500;
-    targetAudioKbps = Number(reqOptions.audioBitrateKbps) || 128;
-  } else if (mode === '1080p') {
-    targetMaxW = 1920;
-    targetMaxH = 1080;
-    targetFps = Number(reqOptions.fps) === 25 ? 25 : 30;
-    targetBitrateKbps = Number(reqOptions.videoBitrateKbps) || 4500;
-    targetAudioKbps = Number(reqOptions.audioBitrateKbps) || 128;
-  } else {
-    // Mode 'auto' adaptif: jaga kualitas asli sumber tanpa turun ke 480p kecuali koneksi/CPU memaksa
-    if (sourceW && sourceH && sourceW >= 1920 && (!safeUploadBudgetKbps || safeUploadBudgetKbps >= 4800) && systemStats.cpuCores >= 4) {
-      targetMaxW = 1920;
-      targetMaxH = 1080;
-      targetFps = 30;
-      targetBitrateKbps = 4500;
-    } else if (!safeUploadBudgetKbps || safeUploadBudgetKbps >= 2200) {
-      targetMaxW = 1280;
-      targetMaxH = 720;
-      targetFps = 30;
-      targetBitrateKbps = safeUploadBudgetKbps ? Math.min(2500, Math.max(1500, safeUploadBudgetKbps - 128)) : 2500;
-    } else {
-      targetMaxW = 854;
-      targetMaxH = 480;
-      targetFps = 25;
-      targetBitrateKbps = Math.max(900, Math.min(1200, safeUploadBudgetKbps - 96));
-      targetAudioKbps = 96;
-      appendStreamLog(
-        entry,
-        `Upload server terdeteksi terbatas (~${uploadKbps} kbps); mode adaptif memilih 480p ${targetBitrateKbps}k agar YouTube tidak buffering.`,
-        secretsToMask
-      );
-    }
-  }
-
-  // Jangan memaksa bitrate melebihi kapasitas upload server jika user memilih 1080p/720p terlalu tinggi
-  if (safeUploadBudgetKbps && targetBitrateKbps > safeUploadBudgetKbps) {
-    const adjusted = Math.max(800, safeUploadBudgetKbps - targetAudioKbps);
-    if (mode === '1080p' && adjusted < 2800) {
-      targetMaxW = 1280;
-      targetMaxH = 720;
-      targetBitrateKbps = Math.min(2500, adjusted);
-      appendStreamLog(
-        entry,
-        `Upload internet (${uploadKbps} kbps) tidak cukup untuk 1080p 4500k; otomatis adaptasi ke 720p ${targetBitrateKbps}k agar stabil.`,
-        secretsToMask
-      );
-    } else {
-      targetBitrateKbps = adjusted;
-      appendStreamLog(
-        entry,
-        `Menyesuaikan bitrate video menjadi ${targetBitrateKbps}k mengikuti batas upload server (~${uploadKbps} kbps).`,
-        secretsToMask
-      );
-    }
-  }
-
-  // Pertahankan kualitas asli (Direct Stream Copy) jika sumber sudah H.264 yuv420p kompatibel & muat dalam anggaran upload
-  const copyMaxBitrate =
-    mode === 'auto'
-      ? safeUploadBudgetKbps
-        ? Math.min(6500, safeUploadBudgetKbps)
-        : 6000
-      : Math.round(targetBitrateKbps * 1.15);
-
-  const canCopyVideo = Boolean(
-    reqOptions.smartCopy !== false &&
-      probe &&
+  const isSourceH264Compatible = Boolean(
+    probe &&
       probe.videoCodec === 'h264' &&
       probe.pixFmt === 'yuv420p' &&
-      sourceW &&
-      sourceH &&
-      sourceW <= targetMaxW &&
-      sourceH <= targetMaxH &&
-      sourceFps &&
-      sourceFps <= 60.5 &&
-      sourceBitrate &&
-      sourceBitrate <= copyMaxBitrate
+      sourceW > 0 &&
+      sourceH > 0 &&
+      sourceFps <= 60.5
   );
-
-  const canCopyAudio = Boolean(
-    canCopyVideo &&
-      probe &&
+  const isAudioAacCompatible = Boolean(
+    probe &&
       probe.audioCodec === 'aac' &&
       (probe.audioSampleRate === 44100 || probe.audioSampleRate === 48000) &&
       probe.audioChannels === 2
   );
 
+  const cpuPreset = cpuCores <= 2 ? 'superfast' : 'veryfast';
+  const cpuThreads = Math.max(1, Math.min(4, cpuCores));
+  const x264Profile = cpuCores <= 2 ? 'main' : 'high';
+
+  const ladder = [
+    {
+      tierIndex: 0,
+      name: '360p Darurat',
+      targetMaxW: 640,
+      targetMaxH: 360,
+      targetFps: 24,
+      targetBitrateKbps: 650,
+      targetAudioKbps: 96,
+      canCopyVideo: false,
+      canCopyAudio: false,
+      cpuPreset,
+      cpuThreads,
+      x264Profile,
+    },
+    {
+      tierIndex: 1,
+      name: '480p Ringan Stabil',
+      targetMaxW: 854,
+      targetMaxH: 480,
+      targetFps: 25,
+      targetBitrateKbps: 1000,
+      targetAudioKbps: 128,
+      canCopyVideo: false,
+      canCopyAudio: false,
+      cpuPreset,
+      cpuThreads,
+      x264Profile,
+    },
+    {
+      tierIndex: 2,
+      name: '720p Adaptif Stabil',
+      targetMaxW: 1280,
+      targetMaxH: 720,
+      targetFps: 25,
+      targetBitrateKbps: 1600,
+      targetAudioKbps: 128,
+      canCopyVideo: false,
+      canCopyAudio: false,
+      cpuPreset,
+      cpuThreads,
+      x264Profile,
+    },
+    {
+      tierIndex: 3,
+      name: '720p HD',
+      targetMaxW: 1280,
+      targetMaxH: 720,
+      targetFps: 30,
+      targetBitrateKbps: 2200,
+      targetAudioKbps: 128,
+      canCopyVideo: false,
+      canCopyAudio: false,
+      cpuPreset,
+      cpuThreads,
+      x264Profile,
+    },
+  ];
+
+  const maxCopyBitrate = Math.min(4500, safeUploadBudgetKbps - 128);
+  const canUseDirectCopy = Boolean(
+    isSourceH264Compatible &&
+      sourceBitrate &&
+      sourceBitrate <= maxCopyBitrate &&
+      sourceW <= 1920 &&
+      sourceH <= 1080
+  );
+
+  if (canUseDirectCopy) {
+    ladder.push({
+      tierIndex: 4,
+      name: `Asli Direct Copy (${sourceW}x${sourceH})`,
+      targetMaxW: sourceW,
+      targetMaxH: sourceH,
+      targetFps: Math.min(60, Math.round(sourceFps) || 30),
+      targetBitrateKbps: sourceBitrate,
+      targetAudioKbps: 128,
+      canCopyVideo: true,
+      canCopyAudio: isAudioAacCompatible,
+      cpuPreset,
+      cpuThreads,
+      x264Profile,
+    });
+  } else if (cpuCores >= 4 && safeUploadBudgetKbps >= 4800 && sourceW >= 1920) {
+    ladder.push({
+      tierIndex: 4,
+      name: '1080p Full HD',
+      targetMaxW: 1920,
+      targetMaxH: 1080,
+      targetFps: 30,
+      targetBitrateKbps: 4200,
+      targetAudioKbps: 128,
+      canCopyVideo: false,
+      canCopyAudio: false,
+      cpuPreset,
+      cpuThreads,
+      x264Profile,
+    });
+  }
+
+  const enriched = ladder.map((t) => {
+    const effW = t.canCopyVideo ? sourceW : Math.min(t.targetMaxW, sourceW);
+    const effH = t.canCopyVideo ? sourceH : Math.min(t.targetMaxH, sourceH);
+    return {
+      ...t,
+      targetMaxrateKbps: t.targetBitrateKbps,
+      targetBufsizeKbps: t.targetBitrateKbps * 2,
+      effectiveResolution: `${effW}x${effH}`,
+      totalBudgetKbps: t.targetBitrateKbps + t.targetAudioKbps,
+    };
+  });
+
+  let maxAllowedIdx = enriched.findIndex((t) => t.totalBudgetKbps > safeUploadBudgetKbps);
+  maxAllowedIdx = maxAllowedIdx === -1 ? enriched.length - 1 : Math.max(0, maxAllowedIdx - 1);
+
+  let initialIdx = maxAllowedIdx;
+  if (requestedMode === '480p') {
+    initialIdx = Math.min(1, maxAllowedIdx);
+  } else if (requestedMode === '720p') {
+    const copyTier = enriched.findIndex((t) => t.canCopyVideo && t.targetMaxH <= 720);
+    initialIdx = copyTier !== -1 && copyTier <= maxAllowedIdx ? copyTier : Math.min(3, maxAllowedIdx);
+  } else if (requestedMode === '1080p') {
+    initialIdx = maxAllowedIdx;
+  } else {
+    const topTier = enriched[maxAllowedIdx];
+    if (topTier && topTier.canCopyVideo) {
+      initialIdx = maxAllowedIdx;
+    } else if (cpuCores <= 2) {
+      initialIdx = Math.min(2, maxAllowedIdx);
+    } else {
+      initialIdx = maxAllowedIdx;
+    }
+  }
+
   return {
-    mode,
-    targetMaxW,
-    targetMaxH,
-    targetFps,
-    targetBitrateKbps,
-    targetMaxrateKbps: targetBitrateKbps,
-    targetBufsizeKbps: targetBitrateKbps * 2,
-    targetAudioKbps,
-    canCopyVideo,
-    canCopyAudio,
-    effectiveResolution:
-      canCopyVideo && sourceW && sourceH
-        ? `${sourceW}x${sourceH}`
-        : sourceW && sourceH
-          ? `${Math.min(targetMaxW, sourceW)}x${Math.min(targetMaxH, sourceH)}`
-          : `${targetMaxW}x${targetMaxH}`,
+    ladder: enriched,
+    initialIdx,
+    maxAllowedIdx,
+    safeUploadBudgetKbps,
   };
 }
 
 function buildFfmpegArgs(options) {
-  const {
-    sourceType,
-    inputTarget,
-    rtmpTarget,
-    loop,
-    encoder,
-    profile,
-  } = options;
+  const { sourceType, inputTarget, rtmpTarget, loop, encoder, profile, hasAudio = true } = options;
 
-  const args = ['-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:1', '-nostats', '-fflags', '+genpts'];
+  // Gunakan -loglevel info agar pesan koneksi RTMP sebelum "Error opening output files: I/O error" terekam jelas
+  const args = ['-hide_banner', '-loglevel', 'info', '-progress', 'pipe:1', '-nostats', '-fflags', '+genpts'];
+  const needsSilentAudio = sourceType !== 'test' && hasAudio === false;
 
   if (sourceType === 'file') {
     args.push('-re');
@@ -708,6 +959,15 @@ function buildFfmpegArgs(options) {
     args.push('-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100');
   }
 
+  // Jika file video sumber tidak punya track audio, suntikkan audio hening 44.1kHz stereo agar YouTube tidak mendeteksi audio 0 kbps
+  if (needsSilentAudio) {
+    args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+    args.push('-map', '0:v:0', '-map', '1:a:0');
+    if (!loop) {
+      args.push('-shortest');
+    }
+  }
+
   if (profile.canCopyVideo) {
     args.push('-c:v', 'copy');
   } else {
@@ -719,13 +979,20 @@ function buildFfmpegArgs(options) {
     args.push('-vf', scaleFilter, '-r', String(profile.targetFps), '-c:v', encoder || DEFAULT_ENCODER);
 
     if (encoder === 'libx264' || !encoder) {
-      args.push('-preset', 'veryfast', '-tune', 'zerolatency', '-profile:v', 'high');
+      args.push(
+        '-preset', profile.cpuPreset || 'superfast',
+        '-tune', 'zerolatency',
+        '-profile:v', profile.x264Profile || 'main',
+        '-threads', String(profile.cpuThreads || 2),
+        '-x264-params', 'nal-hrd=cbr'
+      );
     } else if (encoder === 'h264_nvenc') {
       args.push('-preset', 'p4', '-tune', 'll');
     }
 
     args.push(
       '-b:v', `${profile.targetBitrateKbps}k`,
+      '-minrate', `${profile.targetBitrateKbps}k`,
       '-maxrate', `${profile.targetMaxrateKbps}k`,
       '-bufsize', `${profile.targetBufsizeKbps}k`,
       '-pix_fmt', 'yuv420p',
@@ -735,8 +1002,15 @@ function buildFfmpegArgs(options) {
     );
   }
 
-  if (profile.canCopyAudio) {
+  if (profile.canCopyAudio && !needsSilentAudio) {
     args.push('-c:a', 'copy');
+  } else if (needsSilentAudio) {
+    args.push(
+      '-c:a', 'aac',
+      '-b:a', `${Math.max(128, profile.targetAudioKbps || 128)}k`,
+      '-ar', '44100',
+      '-ac', '2'
+    );
   } else {
     args.push(
       '-af', 'aresample=async=1:first_pts=0',
@@ -747,27 +1021,109 @@ function buildFfmpegArgs(options) {
     );
   }
 
-  args.push('-rw_timeout', '15000000', '-flvflags', 'no_duration_filesize', '-f', 'flv', rtmpTarget);
+  // Jangan pasang -rw_timeout sebagai output option sebelum -f flv rtmp:// karena memicu Option not found / I/O abort di beberapa build FFmpeg;
+  // pengawasan stall ditangani watchdog -progress Node.js
+  args.push('-flvflags', 'no_duration_filesize', '-f', 'flv', rtmpTarget);
   return args;
 }
 
-function stopStreamProcess(entry, reason = 'Dihentikan oleh pengguna.') {
-  entry.manualStop = true;
+function classifyFfmpegFailure(errorLines, exitCode) {
+  const joined = (errorLines || []).join(' | ');
+  if (/option rw_timeout not found|unrecognized option/i.test(joined)) {
+    return {
+      fatal: true,
+      networkError: false,
+      corruptInput: false,
+      message: 'Versi FFmpeg menolak salah satu parameter argumen. Perbarui server relay ke versi terbaru.',
+    };
+  }
+  if (/no space left on device|disk full/i.test(joined)) {
+    return {
+      fatal: true,
+      networkError: false,
+      corruptInput: false,
+      message: 'Penyimpanan disk komputer penuh. Kosongkan ruang disk terlebih dahulu.',
+    };
+  }
+  if (/permission denied|access is denied|sharing violation/i.test(joined)) {
+    return {
+      fatal: true,
+      networkError: false,
+      corruptInput: false,
+      message: 'Akses file ditolak atau file video sedang terkunci oleh proses lain di Windows.',
+    };
+  }
+  if (/invalid data found|moov atom not found|corrupt|could not find codec parameters/i.test(joined)) {
+    return {
+      fatal: true,
+      networkError: false,
+      corruptInput: true,
+      message: 'File video di server rusak/tidak lengkap (kemungkinan akibat listrik padam). Hapus cache & ulangi MULAI LIVE.',
+    };
+  }
+  if (/failed to publish|netstream\.publish\.badname|unauthorized|rejected|authentication failed/i.test(joined)) {
+    return {
+      fatal: true,
+      networkError: false,
+      corruptInput: false,
+      message: 'Server YouTube menolak Stream Key Anda (kunci tidak valid, belum aktif, atau sedang dipakai siaran lain).',
+    };
+  }
+  if (/connection refused|timed out|network is unreachable|cannot open connection|name resolution|getaddrinfo|tls|ssl/i.test(joined)) {
+    return {
+      fatal: false,
+      networkError: true,
+      corruptInput: false,
+      message: `Koneksi RTMP ke YouTube gagal/terputus (${(errorLines || []).slice(-2).join(' · ') || 'timeout'}).`,
+    };
+  }
+  if (/error opening output files: i\/o error|input\/output error|broken pipe|end of file/i.test(joined)) {
+    const context = (errorLines || []).slice(-3).join(' · ');
+    return {
+      fatal: false,
+      networkError: true,
+      corruptInput: false,
+      message: `YouTube RTMP gagal menerima aliran (I/O error). Periksa Stream Key di YouTube Studio & koneksi port 1935/443. Detail: ${context}`,
+    };
+  }
+  return {
+    fatal: false,
+    networkError: true,
+    corruptInput: false,
+    message: (errorLines || []).slice(-2).join(' · ') || `Proses FFmpeg berhenti (kode: ${exitCode}).`,
+  };
+}
+
+function stopMonitorTimers(entry) {
   if (entry.reconnectTimer) {
     clearTimeout(entry.reconnectTimer);
     entry.reconnectTimer = null;
   }
-  if (entry.downloadStream) {
-    try {
-      entry.downloadStream.destroy();
-    } catch {}
-    entry.downloadStream = null;
+  if (entry.adaptiveTimer) {
+    clearInterval(entry.adaptiveTimer);
+    entry.adaptiveTimer = null;
   }
-  entry.status = 'stopped';
-  entry.endedAt = new Date().toISOString();
+  if (entry.watchdogTimer) {
+    clearInterval(entry.watchdogTimer);
+    entry.watchdogTimer = null;
+  }
+}
 
-  const child = entry.process;
-  if (child && child.exitCode === null) {
+function stopFfmpegChildOnly(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null) {
+      return resolve();
+    }
+
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resolve();
+    };
+
+    child.once('close', done);
+
     try {
       if (child.stdin && child.stdin.writable) {
         child.stdin.write('q\n');
@@ -784,16 +1140,38 @@ function stopStreamProcess(entry, reason = 'Dihentikan oleh pengguna.') {
       try {
         if (child.exitCode === null) {
           if (process.platform === 'win32' && pid) {
-            execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+            execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => done());
           } else {
             child.kill('SIGKILL');
+            done();
           }
+        } else {
+          done();
         }
-      } catch {}
-    }, 2000);
+      } catch {
+        done();
+      }
+    }, 1800);
     if (forceTimer.unref) forceTimer.unref();
+  });
+}
+
+async function stopStreamProcess(entry, reason = 'Dihentikan oleh pengguna.') {
+  entry.manualStop = true;
+  entry.youtubeConnection = 'Terputus';
+  stopMonitorTimers(entry);
+
+  if (entry.downloadStream) {
+    try {
+      entry.downloadStream.destroy();
+    } catch {}
+    entry.downloadStream = null;
   }
 
+  entry.status = 'stopped';
+  entry.endedAt = new Date().toISOString();
+
+  await stopFfmpegChildOnly(entry.process);
   appendStreamLog(entry, reason, entry.secretsToMask);
 }
 
@@ -801,6 +1179,7 @@ async function cleanupOrphanFfmpegOnWindows() {
   if (process.platform !== 'win32') return;
   const trackedPids = new Set(
     Array.from(activeStreams.values())
+      .filter((s) => s.status === 'live' || s.status === 'connecting')
       .map((s) => s.process?.pid)
       .filter(Boolean)
   );
@@ -825,7 +1204,23 @@ function parseProgressOutput(entry, chunkText) {
 
     if (key === 'frame') {
       const n = Number(val);
-      if (Number.isFinite(n)) entry.metrics.frame = n;
+      if (Number.isFinite(n)) {
+        const prevFrame = entry.metrics.frame || 0;
+        entry.metrics.frame = n;
+        if (n > prevFrame) {
+          entry.metrics.lastFrameAdvanceAt = Date.now();
+        }
+        if (n > 0 && !entry.manualStop && entry.status === 'connecting') {
+          entry.status = 'live';
+          entry.liveStartedAtMs = Date.now();
+          entry.youtubeConnection = 'Terhubung';
+          appendStreamLog(
+            entry,
+            `Koneksi RTMP YouTube terhubung dan frame mulai terkirim (${entry.activeRtmpBase}).`,
+            entry.secretsToMask
+          );
+        }
+      }
     } else if (key === 'fps') {
       const n = Number(val);
       if (Number.isFinite(n)) entry.metrics.fps = n;
@@ -837,7 +1232,7 @@ function parseProgressOutput(entry, chunkText) {
       if (match) {
         const sp = Number(match[1]);
         entry.metrics.speed = sp;
-        entry.metrics.speedOk = sp >= 0.9;
+        entry.metrics.speedOk = sp >= 0.92;
         entry.metrics.lastUpdatedAt = Date.now();
       }
     } else if (key === 'out_time') {
@@ -849,26 +1244,185 @@ function parseProgressOutput(entry, chunkText) {
   }
 }
 
-function spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, profile) {
+function startWatchdog(entry, child) {
+  if (entry.watchdogTimer) clearInterval(entry.watchdogTimer);
+
+  entry.watchdogTimer = setInterval(async () => {
+    if (entry.manualStop || entry.switchingProcess || entry.process !== child || child.exitCode !== null) {
+      return;
+    }
+
+    const now = Date.now();
+
+    // 1. Jika status 'live' >= 60 detik tanpa putus, reset counter reconnect agar siaran berjam-jam tahan gangguan sesaat
+    if (entry.status === 'live' && entry.liveStartedAtMs && now - entry.liveStartedAtMs >= 60000 && entry.reconnectAttempts > 0) {
+      entry.reconnectAttempts = 0;
+    }
+
+    // 2. Jika masih 'connecting' (frame === 0) > 25 detik, berarti koneksi RTMP macet/ditolak YouTube
+    if (entry.status === 'connecting' && entry.spawnedAtMs && now - entry.spawnedAtMs > 25000 && (entry.metrics.frame || 0) === 0) {
+      appendStreamLog(
+        entry,
+        'Timeout koneksi RTMP (>25 detik tanpa frame terkirim ke YouTube). Menghentikan proses macet & mencoba failover...',
+        entry.secretsToMask
+      );
+      entry.errorLines.push('Connection timed out during RTMP handshake (>25s)');
+      await stopFfmpegChildOnly(child);
+      return;
+    }
+
+    // 3. Jika sedang 'live' namun frame tidak bertambah > 35 detik (soket RTMP hang diam-diam)
+    if (
+      entry.status === 'live' &&
+      entry.metrics.lastFrameAdvanceAt &&
+      now - entry.metrics.lastFrameAdvanceAt > 35000
+    ) {
+      appendStreamLog(
+        entry,
+        'Aliran frame FFmpeg macet >35 detik (kemungkinan soket RTMP putus diam-diam). Menyambung ulang...',
+        entry.secretsToMask
+      );
+      entry.errorLines.push('RTMP stream stalled >35s without frame progress');
+      await stopFfmpegChildOnly(child);
+    }
+  }, 5000);
+}
+
+function startAdaptiveMonitor(entry) {
+  if (entry.adaptiveTimer) clearInterval(entry.adaptiveTimer);
+  if (entry.requestedMode !== 'auto') return;
+
+  entry.adaptiveTimer = setInterval(async () => {
+    if (entry.manualStop || entry.isSwitchingTier || !['live'].includes(entry.status)) return;
+    if (!entry.adaptiveLadder || entry.adaptiveLadder.length <= 1) return;
+
+    const now = Date.now();
+    const sys = await getSystemStats();
+    entry.lastSystemStats = sys;
+
+    const currentProfile = entry.adaptiveLadder[entry.currentTierIdx];
+    const speed = entry.metrics.speed;
+    const bitrateKbps = entry.metrics.bitrateKbps;
+    const expectedMinBitrate = Math.round(currentProfile.targetBitrateKbps * 0.65);
+
+    const isSlowEncoding = typeof speed === 'number' && speed < 0.92 && entry.metrics.frame > 40;
+    const isBitrateDropping =
+      typeof bitrateKbps === 'number' &&
+      bitrateKbps > 0 &&
+      bitrateKbps < expectedMinBitrate &&
+      entry.metrics.frame > 60;
+    const isCpuOverloaded = sys.cpuPercent >= 92 && isSlowEncoding;
+
+    if (isSlowEncoding || isBitrateDropping || isCpuOverloaded) {
+      entry.slowStreak += 1;
+      entry.healthyStreak = 0;
+    } else if (typeof speed === 'number' && speed >= 0.98 && sys.cpuPercent < 78 && sys.ramFreeMb >= 350) {
+      entry.healthyStreak += 1;
+      entry.slowStreak = 0;
+    } else {
+      entry.slowStreak = Math.max(0, entry.slowStreak - 1);
+    }
+
+    const sinceLastChangeMs = now - (entry.lastTierChangeAt || 0);
+
+    if (entry.slowStreak >= 3 && sinceLastChangeMs >= 45000 && entry.currentTierIdx > 0) {
+      const nextIdx = entry.currentTierIdx - 1;
+      const nextProfile = entry.adaptiveLadder[nextIdx];
+      entry.slowStreak = 0;
+      entry.healthyStreak = 0;
+      entry.isSwitchingTier = true;
+      appendStreamLog(
+        entry,
+        `Adaptive: kecepatan/upload melemah (speed=${speed}x, bitrate=${bitrateKbps}k, CPU=${sys.cpuPercent}%). Menurunkan ke ${nextProfile.name} (${nextProfile.targetBitrateKbps}k).`,
+        entry.secretsToMask
+      );
+      await switchStreamProfile(entry, nextIdx);
+      entry.isSwitchingTier = false;
+      return;
+    }
+
+    if (
+      entry.healthyStreak >= 18 &&
+      sinceLastChangeMs >= 180000 &&
+      entry.currentTierIdx < entry.maxAllowedIdx
+    ) {
+      const nextIdx = entry.currentTierIdx + 1;
+      const nextProfile = entry.adaptiveLadder[nextIdx];
+      entry.healthyStreak = 0;
+      entry.slowStreak = 0;
+      entry.isSwitchingTier = true;
+      appendStreamLog(
+        entry,
+        `Adaptive: koneksi & CPU stabil >3 menit (CPU=${sys.cpuPercent}%, speed=${speed}x). Menaikkan bertahap ke ${nextProfile.name} (${nextProfile.targetBitrateKbps}k).`,
+        entry.secretsToMask
+      );
+      await switchStreamProfile(entry, nextIdx);
+      entry.isSwitchingTier = false;
+    }
+  }, 10000);
+}
+
+async function switchStreamProfile(entry, nextTierIdx) {
+  if (entry.manualStop || entry.status === 'stopped') return;
+  entry.currentTierIdx = nextTierIdx;
+  entry.lastTierChangeAt = Date.now();
+  entry.switchingProcess = true;
+  await stopFfmpegChildOnly(entry.process);
+  entry.switchingProcess = false;
+  if (!entry.manualStop && entry.status !== 'stopped') {
+    await spawnFfmpegForEntry(
+      entry,
+      entry.resolvedSourceType,
+      entry.resolvedInputTarget,
+      entry.adaptiveLadder[nextTierIdx]
+    );
+  }
+}
+
+async function spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, profile) {
+  if (entry.manualStop || entry.status === 'stopped') return;
+
+  if (entry.process && entry.process.exitCode === null) {
+    await stopFfmpegChildOnly(entry.process);
+  }
+  await cleanupOrphanFfmpegOnWindows();
+
+  entry.resolvedSourceType = resolvedSourceType;
+  entry.resolvedInputTarget = resolvedInputTarget;
+
+  const activeBase = entry.rtmpCandidates[entry.rtmpCandidateIdx] || DEFAULT_RTMP_URL;
+  entry.activeRtmpBase = activeBase;
+  const rtmpTarget = buildRtmpTargetUrl(activeBase, entry.cleanStreamKey);
+
+  const hasAudio = entry.sourceInfo ? Boolean(entry.sourceInfo.audioCodec) : true;
   const args = buildFfmpegArgs({
     sourceType: resolvedSourceType,
     inputTarget: resolvedInputTarget,
-    rtmpTarget: entry.rtmpTarget,
+    rtmpTarget,
     loop: entry.loop,
     encoder: entry.encoder,
     profile,
+    hasAudio,
   });
 
   entry.resolution = profile.effectiveResolution;
   entry.fps = profile.targetFps;
   entry.videoBitrateKbps = profile.targetBitrateKbps;
-  entry.audioBitrateKbps = profile.targetAudioKbps;
+  entry.audioBitrateKbps = !hasAudio ? Math.max(128, profile.targetAudioKbps) : profile.targetAudioKbps;
+  entry.activeTierName = profile.name;
+  entry.metrics.bufsizeKbps = profile.targetBufsizeKbps;
   entry.metrics.videoMode = profile.canCopyVideo ? 'copy' : 'transcode';
-  entry.metrics.audioMode = profile.canCopyAudio ? 'copy' : 'transcode';
+  entry.metrics.audioMode = !hasAudio ? 'silent-aac' : (profile.canCopyAudio ? 'copy' : 'transcode');
+  entry.metrics.frame = 0;
+  entry.metrics.lastFrameAdvanceAt = Date.now();
+  entry.metrics.lastUpdatedAt = Date.now();
+  entry.errorLines = [];
+  entry.spawnedAtMs = Date.now();
+  entry.liveStartedAtMs = null;
 
   appendStreamLog(
     entry,
-    `Menjalankan FFmpeg (${entry.resolution}, ${entry.fps} FPS, ${entry.videoBitrateKbps}k, video=${entry.metrics.videoMode}, audio=${entry.metrics.audioMode})`,
+    `Memulai FFmpeg [${profile.name}] ke ${activeBase}: ${entry.resolution} · ${entry.fps} FPS · ${entry.videoBitrateKbps}k (buf ${profile.targetBufsizeKbps}k) · video=${entry.metrics.videoMode} audio=${entry.metrics.audioMode}`,
     entry.secretsToMask
   );
 
@@ -879,7 +1433,9 @@ function spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, pro
   });
 
   entry.process = child;
-  entry.status = 'live';
+  entry.status = 'connecting';
+  entry.youtubeConnection = 'Menghubungkan ke YouTube...';
+  entry.lastTierChangeAt = Date.now();
 
   child.stdout.on('data', (chunk) => {
     parseProgressOutput(entry, chunk.toString('utf8'));
@@ -888,58 +1444,123 @@ function spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, pro
   child.stderr.on('data', (chunk) => {
     const lines = String(chunk).split(/\r?\n/).filter(Boolean);
     for (const line of lines) {
-      appendStreamLog(entry, line, entry.secretsToMask);
-      if (/error|failed|invalid|refused|timed out|broken pipe/i.test(line)) {
-        entry.error = maskSecret(line, entry.secretsToMask);
+      const safeLine = maskSecret(line, entry.secretsToMask);
+      // Simpan semua baris penting ke log; baris info codec standar tidak perlu membanjiri errorLines
+      const isErrLine = /error|failed|invalid|refused|timed out|broken pipe|could not|unable|denied|no space|unreachable|not found/i.test(safeLine);
+      if (isErrLine) {
+        entry.errorLines.push(safeLine);
+        if (entry.errorLines.length > 15) {
+          entry.errorLines.shift();
+        }
+      }
+      if (isErrLine || /rtmp|handshake|publishing|opening|stream #|output #/i.test(safeLine)) {
+        appendStreamLog(entry, safeLine, entry.secretsToMask);
       }
     }
   });
 
   child.on('error', (err) => {
+    stopMonitorTimers(entry);
     entry.status = 'error';
+    entry.youtubeConnection = 'Terputus';
     entry.endedAt = new Date().toISOString();
     entry.error = 'Gagal menjalankan FFmpeg: ' + err.message;
     appendStreamLog(entry, entry.error, entry.secretsToMask);
   });
 
   child.on('close', (code) => {
+    if (entry.watchdogTimer) {
+      clearInterval(entry.watchdogTimer);
+      entry.watchdogTimer = null;
+    }
     entry.exitCode = code;
-    if (entry.manualStop || entry.status === 'stopped') {
-      entry.status = 'stopped';
-      entry.endedAt = new Date().toISOString();
-      appendStreamLog(entry, `Proses FFmpeg berhenti normal (kode: ${code}).`, entry.secretsToMask);
+
+    if (entry.switchingProcess) {
       return;
     }
 
-    if (code !== 0 && entry.reconnectAttempts < 5) {
+    if (entry.manualStop || entry.status === 'stopped') {
+      stopMonitorTimers(entry);
+      entry.status = 'stopped';
+      entry.youtubeConnection = 'Terputus';
+      entry.endedAt = new Date().toISOString();
+      appendStreamLog(entry, `Proses FFmpeg berhenti bersih (kode: ${code}).`, entry.secretsToMask);
+      return;
+    }
+
+    const diagnosis = classifyFfmpegFailure(entry.errorLines, code);
+    entry.error = diagnosis.message;
+
+    // Jika input file korup akibat mati lampu, hapus cache rusak agar percobaan berikutnya mengunduh ulang bersih
+    if (diagnosis.corruptInput && entry.localFilePath && path.basename(entry.localFilePath).startsWith('gdrive_')) {
+      removeCachedVideoWithMeta(entry.localFilePath);
+      appendStreamLog(entry, 'Cache video rusak dihapus otomatis agar unduhan berikutnya bersih.', entry.secretsToMask);
+    }
+
+    const maxRetries = 3;
+    const canRetry = !diagnosis.fatal && code !== 0 && entry.reconnectAttempts < maxRetries;
+
+    if (canRetry) {
       entry.reconnectAttempts += 1;
+      const attempt = entry.reconnectAttempts;
+      // Stepped backoff: 5s -> 10s -> 20s
+      const delayMs = 5000 * Math.pow(2, attempt - 1);
+      const delaySec = Math.round(delayMs / 1000);
+
+      // Rotasi endpoint RTMP/RTMPS jika kegagalan terjadi di awal koneksi (sebelum frame terkirim)
+      if ((entry.metrics.frame || 0) === 0 && entry.rtmpCandidates.length > 1) {
+        entry.rtmpCandidateIdx = (entry.rtmpCandidateIdx + 1) % entry.rtmpCandidates.length;
+      } else if (entry.requestedMode === 'auto' && entry.currentTierIdx > 0 && (entry.metrics.frame || 0) > 0) {
+        entry.currentTierIdx -= 1;
+      }
+
+      const nextEndpoint = entry.rtmpCandidates[entry.rtmpCandidateIdx];
+      const nextProfile = entry.adaptiveLadder[entry.currentTierIdx];
+      entry.status = 'connecting';
+      entry.youtubeConnection = `Menyambung ulang (${attempt}/${maxRetries}) dalam ${delaySec}d...`;
+
       appendStreamLog(
         entry,
-        `Koneksi FFmpeg terputus (kode: ${code}). Mencoba menyambung ulang (${entry.reconnectAttempts}/5) dalam 3 detik...`,
+        `${diagnosis.message} Menyambung ulang (${attempt}/${maxRetries}) via ${nextEndpoint} [${nextProfile.name}] dalam ${delaySec} detik...`,
         entry.secretsToMask
       );
+
+      if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = setTimeout(() => {
+        entry.reconnectTimer = null;
         if (!entry.manualStop && entry.status !== 'stopped') {
-          spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, profile);
+          spawnFfmpegForEntry(
+            entry,
+            resolvedSourceType,
+            resolvedInputTarget,
+            entry.adaptiveLadder[entry.currentTierIdx]
+          );
         }
-      }, 3000);
+      }, delayMs);
       return;
     }
 
+    stopMonitorTimers(entry);
     entry.status = code === 0 ? 'stopped' : 'error';
+    entry.youtubeConnection = 'Terputus';
     entry.endedAt = new Date().toISOString();
-    if (!entry.error && code !== 0) {
-      entry.error = `Proses FFmpeg berhenti tidak normal (kode: ${code}).`;
-    }
-    appendStreamLog(entry, `Proses FFmpeg selesai (kode: ${code}).`, entry.secretsToMask);
+    appendStreamLog(entry, `Live dihentikan: ${entry.error} (kode: ${code})`, entry.secretsToMask);
   });
+
+  startWatchdog(entry, child);
+  startAdaptiveMonitor(entry);
 }
 
 function serializeStream(entry, systemStats = null) {
+  const sys = systemStats || entry.lastSystemStats || null;
   return {
     id: entry.id,
     title: entry.title,
     status: entry.status,
+    youtubeConnection: entry.youtubeConnection || 'Menghubungkan',
+    activeRtmpBase: entry.activeRtmpBase || null,
+    activeTier: entry.activeTierName || null,
+    requestedMode: entry.requestedMode || 'auto',
     sourceType: entry.sourceType,
     sourceLabel: entry.sourceLabel,
     resolution: entry.resolution,
@@ -956,7 +1577,7 @@ function serializeStream(entry, systemStats = null) {
     error: entry.error || null,
     metrics: entry.metrics,
     sourceInfo: entry.sourceInfo || null,
-    system: systemStats,
+    system: sys,
     lastLog: entry.logs[entry.logs.length - 1] || '',
     logs: entry.logs.slice(-30),
   };
@@ -965,7 +1586,9 @@ function serializeStream(entry, systemStats = null) {
 app.get('/', async (_req, res) => {
   const ffmpeg = await checkFfmpegVersion();
   const sys = await getSystemStats();
-  const runningCount = Array.from(activeStreams.values()).filter((s) => s.status === 'live' || s.status === 'preparing').length;
+  const runningCount = Array.from(activeStreams.values()).filter((s) =>
+    ['preparing', 'connecting', 'live'].includes(s.status)
+  ).length;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html>
 <html lang="id">
@@ -975,10 +1598,10 @@ app.get('/', async (_req, res) => {
   <title>KangBas Server Lokal</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background:#f6f7f8; color:#111827; margin:0; padding:40px 20px; }
-    .card { max-width:660px; margin:0 auto; background:#fff; border:1px solid #e5e7eb; border-radius:12px; padding:28px; }
+    .card { max-width:680px; margin:0 auto; background:#fff; border:1px solid #e5e7eb; border-radius:12px; padding:28px; }
     h1 { margin:0 0 8px; font-size:22px; }
     p { color:#4b5563; line-height:1.6; margin:0 0 20px; }
-    dl { display:grid; grid-template-columns:180px 1fr; gap:10px 16px; border-top:1px solid #f1f3f5; padding-top:16px; font-size:14px; }
+    dl { display:grid; grid-template-columns:190px 1fr; gap:10px 16px; border-top:1px solid #f1f3f5; padding-top:16px; font-size:14px; }
     dt { color:#6b7280; }
     dd { margin:0; font-family:ui-monospace, monospace; font-weight:600; word-break:break-all; }
     .ok { color:#15803d; }
@@ -987,14 +1610,16 @@ app.get('/', async (_req, res) => {
 </head>
 <body>
   <div class="card">
-    <h1>KangBas Server Lokal Aktif</h1>
-    <p>Komputer Windows 10 ini siap melayani permintaan live streaming YouTube dari <strong>kangbas.my.id</strong>.</p>
+    <h1>KangBas Server Lokal Aktif (v4 Stabil RTMP/RTMPS)</h1>
+    <p>Komputer Windows 10 ini siap melayani live streaming YouTube adaptif dari <strong>kangbas.my.id</strong>.</p>
     <dl>
       <dt>Port Server</dt><dd>${PORT}</dd>
       <dt>Status FFmpeg</dt><dd class="${ffmpeg.available ? 'ok' : 'err'}">${ffmpeg.available ? 'Siap digunakan' : 'Belum terdeteksi'}</dd>
       <dt>Stream Aktif</dt><dd>${runningCount}</dd>
       <dt>Proses ffmpeg.exe</dt><dd>${sys.ffmpegProcessCount}</dd>
-      <dt>CPU / RAM</dt><dd>${sys.cpuPercent}% (${sys.cpuCores} core) · ${sys.ramUsedMb}/${sys.ramTotalMb} MB</dd>
+      <dt>CPU / RAM</dt><dd>${sys.cpuPercent}% (${sys.cpuCores} core) · ${sys.ramUsedMb}/${sys.ramTotalMb} MB (${sys.ramUsedPercent}%)</dd>
+      <dt>Sisa Disk Video</dt><dd>${sys.diskFreeMb !== null ? sys.diskFreeMb + ' MB' : 'Tidak terbaca'}</dd>
+      <dt>Upload Terukur</dt><dd>${sys.uploadMbps ? sys.uploadMbps + ' Mbps' : 'Belum diukur'}</dd>
       <dt>Folder Video</dt><dd>${VIDEOS_DIR}</dd>
       <dt>API Key Aktif</dt><dd>${REQUIRE_API_KEY && API_SECRET ? 'Ya (Dilindungi)' : 'Tidak'}</dd>
     </dl>
@@ -1006,11 +1631,12 @@ app.get('/', async (_req, res) => {
 app.get('/api/health', async (_req, res) => {
   const ffmpeg = await checkFfmpegVersion();
   const sys = await getSystemStats();
-  const liveCount = Array.from(activeStreams.values()).filter(
-    (s) => s.status === 'live' || s.status === 'preparing'
+  const liveCount = Array.from(activeStreams.values()).filter((s) =>
+    ['preparing', 'connecting', 'live'].includes(s.status)
   ).length;
   res.json({
     ok: true,
+    version: 4,
     service: 'KangBas Live Stream Server',
     hostname: os.hostname(),
     platform: process.platform,
@@ -1031,12 +1657,20 @@ app.get('/api/diagnostics', requireAuth, async (req, res) => {
     await measureUploadSpeedKbps(true);
   }
   const sys = await getSystemStats();
+  const rtmpProbe = await selectReachableRtmpBase(buildRtmpCandidateBases(DEFAULT_RTMP_URL));
   res.json({
     ok: true,
+    version: 4,
     hostname: os.hostname(),
     platform: process.platform,
+    serverTimeIso: new Date().toISOString(),
     ffmpeg,
     system: sys,
+    rtmpConnectivity: {
+      reachable: Boolean(rtmpProbe.selectedBase),
+      recommendedBase: rtmpProbe.selectedBase,
+      attempts: rtmpProbe.results,
+    },
     videosDir: VIDEOS_DIR,
     logsDir: LOGS_DIR,
   });
@@ -1084,8 +1718,14 @@ app.delete('/api/videos/:name', requireAuth, (req, res) => {
   if (!safePath || !fs.existsSync(safePath)) {
     return res.status(404).json({ ok: false, error: 'File video tidak ditemukan.' });
   }
+  const inUse = Array.from(activeStreams.values()).some(
+    (s) => s.localFilePath === safePath && ['preparing', 'connecting', 'live'].includes(s.status)
+  );
+  if (inUse) {
+    return res.status(409).json({ ok: false, error: 'File sedang digunakan oleh siaran yang aktif.' });
+  }
   try {
-    fs.unlinkSync(safePath);
+    removeCachedVideoWithMeta(safePath);
     return res.json({ ok: true, deleted: path.basename(safePath) });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
@@ -1103,7 +1743,7 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
   if (!ffmpeg.available) {
     return res.status(503).json({
       ok: false,
-      error: 'FFmpeg belum ditemukan di Windows PATH. Jalankan ulang PASANG_SERVER_1KLIK.bat.',
+      error: 'FFmpeg belum ditemukan di Windows PATH. Pastikan ffmpeg.exe terpasang.',
     });
   }
 
@@ -1124,22 +1764,26 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     fps = DEFAULT_FPS,
     videoBitrateKbps = DEFAULT_VIDEO_BITRATE,
     audioBitrateKbps = DEFAULT_AUDIO_BITRATE,
-    smartCopy = true,
   } = req.body || {};
 
   const cleanKey = String(streamKey || '').trim();
   if (!cleanKey) {
     return res.status(400).json({ ok: false, error: 'Stream Key YouTube wajib diisi.' });
   }
+  if (!isValidYoutubeStreamKey(cleanKey)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Format Stream Key YouTube tidak valid (masukkan hanya kode Stream Key, bukan URL penuh dan tanpa spasi).',
+    });
+  }
   if (!isValidRtmpBase(rtmpUrl)) {
     return res.status(400).json({ ok: false, error: 'URL RTMP tidak valid (harus diawali rtmp:// atau rtmps://).' });
   }
 
-  // Cegah proses FFmpeg ganda jika diminta replaceExisting (default true)
   if (replaceExisting) {
     for (const existing of activeStreams.values()) {
-      if (existing.status === 'live' || existing.status === 'preparing') {
-        stopStreamProcess(existing, 'Menghentikan stream sebelumnya untuk mencegah proses FFmpeg ganda.');
+      if (['preparing', 'connecting', 'live'].includes(existing.status)) {
+        await stopStreamProcess(existing, 'Menghentikan siaran sebelumnya untuk mencegah proses FFmpeg ganda.');
       }
     }
     await cleanupOrphanFfmpegOnWindows();
@@ -1147,8 +1791,7 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
 
   const allowedEncoders = new Set(['libx264', 'h264_nvenc', 'h264_qsv', 'h264_amf']);
   const safeEncoder = allowedEncoders.has(encoder) ? encoder : 'libx264';
-  const safeRtmpBase = String(rtmpUrl).replace(/\/+$/, '');
-  const rtmpTarget = safeRtmpBase + '/' + cleanKey;
+  const rtmpCandidates = buildRtmpCandidateBases(rtmpUrl);
   const secretsToMask = [cleanKey, API_SECRET];
 
   let sourceLabel = '';
@@ -1180,15 +1823,22 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'sourceType harus bernilai: file, url, atau test.' });
   }
 
+  const requestedMode = ['auto', '480p', '720p', '1080p'].includes(qualityMode) ? qualityMode : 'auto';
   const streamId = 'str_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
   const entry = {
     id: streamId,
     title: String(title).slice(0, 80),
     status: 'preparing',
+    youtubeConnection: 'Memeriksa koneksi & video...',
+    requestedMode,
+    activeTierName: null,
+    activeRtmpBase: rtmpCandidates[0],
+    rtmpCandidates,
+    rtmpCandidateIdx: 0,
+    cleanStreamKey: cleanKey,
     sourceType,
     sourceLabel,
     localFilePath,
-    rtmpTarget,
     secretsToMask,
     resolution: String(resolution),
     fps: Number(fps) === 25 ? 25 : 30,
@@ -1197,33 +1847,48 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     encoder: safeEncoder,
     loop: Boolean(loop),
     manualStop: false,
+    switchingProcess: false,
+    isSwitchingTier: false,
     reconnectAttempts: 0,
     reconnectTimer: null,
+    adaptiveTimer: null,
+    watchdogTimer: null,
     downloadStream: null,
     downloadProgress: null,
+    slowStreak: 0,
+    healthyStreak: 0,
+    lastTierChangeAt: 0,
+    adaptiveLadder: null,
+    currentTierIdx: 0,
+    maxAllowedIdx: 0,
+    lastSystemStats: null,
+    spawnedAtMs: null,
+    liveStartedAtMs: null,
     startedAt: new Date().toISOString(),
     endedAt: null,
     exitCode: null,
     error: null,
+    errorLines: [],
     process: null,
     sourceInfo: null,
     metrics: {
       frame: 0,
       fps: 0,
       bitrateKbps: 0,
+      bufsizeKbps: 0,
       speed: 1,
       speedOk: true,
       outTime: '00:00:00',
       dropFrames: 0,
       videoMode: null,
       audioMode: null,
+      lastFrameAdvanceAt: Date.now(),
       lastUpdatedAt: Date.now(),
     },
     logs: [],
   };
 
   activeStreams.set(streamId, entry);
-  // Bersihkan riwayat stream selesai yang lebih dari 10 entri agar memori tetap ringan
   const finishedKeys = Array.from(activeStreams.entries())
     .filter(([, s]) => s.status === 'stopped' || s.status === 'error')
     .map(([k]) => k);
@@ -1234,6 +1899,28 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
 
   const prepareAndLaunch = async () => {
     try {
+      // 1. Uji koneksi RTMP/RTMPS ke YouTube terlebih dahulu sebelum unduh panjang atau spawn FFmpeg
+      appendStreamLog(entry, 'Menguji konektivitas RTMP/RTMPS ke server ingest YouTube...', secretsToMask);
+      const rtmpProbe = await selectReachableRtmpBase(entry.rtmpCandidates);
+      if (!rtmpProbe.selectedBase) {
+        const detailSummary = rtmpProbe.results.map((r) => `${r.host}:${r.port} (${r.reason})`).join('; ');
+        throw new Error(
+          `Tidak dapat menghubungi server YouTube Live (port 1935/443). Periksa koneksi internet PC Windows 10, DNS router setelah mati lampu, atau firewall. Detail: ${detailSummary}`
+        );
+      }
+
+      const matchedIdx = entry.rtmpCandidates.indexOf(rtmpProbe.selectedBase);
+      entry.rtmpCandidateIdx = matchedIdx >= 0 ? matchedIdx : 0;
+      entry.activeRtmpBase = rtmpProbe.selectedBase;
+      appendStreamLog(
+        entry,
+        `Server ingest YouTube terjangkau: ${rtmpProbe.selectedBase} (${rtmpProbe.check.resolvedIp || rtmpProbe.check.host}:${rtmpProbe.check.port}, ${rtmpProbe.check.latencyMs}ms)`,
+        secretsToMask
+      );
+
+      if (entry.manualStop || entry.status === 'stopped') return;
+
+      // 2. Siapkan file video lokal (Google Drive cache dengan validasi integritas pasca mati lampu)
       let resolvedSourceType = sourceType;
       let resolvedInputTarget = '';
 
@@ -1244,18 +1931,26 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
       } else if (autoDownload && detectedDriveId) {
         const cachedPath = path.join(VIDEOS_DIR, `gdrive_${detectedDriveId}.mp4`);
         let cacheReady = false;
-        if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 100 * 1024) {
-          const existingProbe = await probeMediaFile(cachedPath);
-          if (existingProbe) {
-            cacheReady = true;
-            appendStreamLog(entry, `Menggunakan cache video lokal: ${path.basename(cachedPath)}`, secretsToMask);
-          } else {
-            try { fs.unlinkSync(cachedPath); } catch {}
+        if (fs.existsSync(cachedPath)) {
+          const stat = fs.statSync(cachedPath);
+          const meta = readCacheMeta(cachedPath);
+          const sizeMatchesMeta = !meta || !meta.sizeBytes || stat.size === meta.sizeBytes;
+          if (stat.size > 65536 && sizeMatchesMeta) {
+            const existingProbe = await probeMediaFile(cachedPath);
+            if (existingProbe) {
+              cacheReady = true;
+              entry.downloadProgress = 100;
+              appendStreamLog(entry, `Menggunakan cache video lokal terverifikasi: ${path.basename(cachedPath)}`, secretsToMask);
+            }
+          }
+          if (!cacheReady) {
+            appendStreamLog(entry, 'Cache video sebelumnya tidak lengkap/rusak — mengunduh ulang agar bersih...', secretsToMask);
+            removeCachedVideoWithMeta(cachedPath);
           }
         }
 
         if (!cacheReady) {
-          appendStreamLog(entry, 'Mengunduh video Google Drive ke server Windows 10...', secretsToMask);
+          appendStreamLog(entry, 'Mengunduh video Google Drive ke server Windows 10 sebelum live...', secretsToMask);
           await downloadHttpToFile(String(sourceUrl).trim(), cachedPath, entry, 0, secretsToMask);
         }
 
@@ -1269,13 +1964,19 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
 
       if (entry.manualStop || entry.status === 'stopped') return;
 
+      // 3. Periksa integritas video via ffprobe
       let probe = null;
       if (resolvedSourceType !== 'test') {
-        appendStreamLog(entry, 'Memeriksa spesifikasi video sumber via ffprobe...', secretsToMask);
+        appendStreamLog(entry, 'Memeriksa integritas & spesifikasi video via ffprobe...', secretsToMask);
         probe = await probeMediaFile(resolvedInputTarget);
         entry.sourceInfo = probe;
         if (resolvedSourceType === 'file' && !probe) {
-          throw new Error('File hasil unduhan bukan video valid atau korup. Pastikan link Google Drive mengarah ke file video publik.');
+          if (entry.localFilePath && path.basename(entry.localFilePath).startsWith('gdrive_')) {
+            removeCachedVideoWithMeta(entry.localFilePath);
+          }
+          throw new Error(
+            'File video tidak valid atau korup setelah diunduh. Pastikan tautan Google Drive benar-benar berupa file video.'
+          );
         }
         if (probe) {
           appendStreamLog(
@@ -1286,34 +1987,41 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
         }
       }
 
+      // 4. Ukur kapasitas PC & upload nyata lalu pilih profil adaptif
       await measureUploadSpeedKbps(false);
       const sysStats = await getSystemStats();
+      entry.lastSystemStats = sysStats;
       appendStreamLog(
         entry,
-        `Kondisi server: CPU ${sysStats.cpuPercent}% (${sysStats.cpuCores} core), RAM bebas ${sysStats.ramFreeMb} MB, upload ~${sysStats.uploadKbps || '?'} kbps`,
+        `Kapasitas PC: CPU ${sysStats.cpuPercent}% (${sysStats.cpuCores} core), RAM ${sysStats.ramUsedMb}/${sysStats.ramTotalMb} MB, Disk bebas ${sysStats.diskFreeMb ?? '?'} MB, Upload ~${sysStats.uploadMbps || '?'} Mbps`,
         secretsToMask
       );
 
       if (entry.manualStop || entry.status === 'stopped') return;
 
-      const profile = await resolveAdaptiveProfile(
-        {
-          qualityMode,
-          fps: Number(fps),
-          videoBitrateKbps,
-          audioBitrateKbps,
-          smartCopy,
-        },
+      const { ladder, initialIdx, maxAllowedIdx, safeUploadBudgetKbps } = buildAdaptiveLadder(
         probe,
         sysStats,
+        requestedMode
+      );
+
+      entry.adaptiveLadder = ladder;
+      entry.currentTierIdx = initialIdx;
+      entry.maxAllowedIdx = maxAllowedIdx;
+
+      const selectedProfile = ladder[initialIdx];
+      appendStreamLog(
         entry,
+        `Batas aman upload: ~${safeUploadBudgetKbps} kbps (headroom 38%). Profil awal terpilih: ${selectedProfile.name}`,
         secretsToMask
       );
 
-      spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, profile);
+      await spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarget, selectedProfile);
     } catch (err) {
       if (!entry.manualStop && entry.status !== 'stopped') {
+        stopMonitorTimers(entry);
         entry.status = 'error';
+        entry.youtubeConnection = 'Terputus';
         entry.endedAt = new Date().toISOString();
         entry.error = maskSecret(err.message || 'Gagal menyiapkan video streaming.', secretsToMask);
         appendStreamLog(entry, 'Error persiapan stream: ' + entry.error, secretsToMask);
@@ -1321,10 +2029,8 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     }
   };
 
-  // Jalankan persiapan di background agar HTTP start tidak timeout untuk file Drive besar
   const prepPromise = prepareAndLaunch();
 
-  // Tunggu maksimal 1.5 detik jika file sudah di-cache agar status langsung 'live' bila siap cepat
   await Promise.race([
     prepPromise,
     new Promise((resolve) => setTimeout(resolve, 1500)),
@@ -1347,15 +2053,14 @@ app.post('/api/streams/stop', requireAuth, async (req, res) => {
 
   for (const [streamId, entry] of activeStreams.entries()) {
     const shouldStop = Boolean(all) || streamId === id;
-    if (shouldStop && (entry.status === 'live' || entry.status === 'preparing')) {
-      stopStreamProcess(entry, 'Dihentikan oleh pengguna.');
+    if (shouldStop && ['preparing', 'connecting', 'live'].includes(entry.status)) {
+      await stopStreamProcess(entry, 'Dihentikan oleh pengguna.');
       stoppedIds.push(streamId);
     }
   }
 
-  if (Boolean(all)) {
-    await cleanupOrphanFfmpegOnWindows();
-  }
+  await cleanupOrphanFfmpegOnWindows();
+  cleanupStalePartFiles();
 
   return res.json({ ok: true, stoppedIds });
 });
@@ -1364,10 +2069,10 @@ app.use((err, _req, res, _next) => {
   return res.status(400).json({ ok: false, error: err.message || 'Permintaan tidak valid.' });
 });
 
-function shutdownAll() {
+async function shutdownAll() {
   for (const entry of activeStreams.values()) {
-    if (entry.status === 'live' || entry.status === 'preparing') {
-      stopStreamProcess(entry, 'Server dimatikan.');
+    if (['preparing', 'connecting', 'live'].includes(entry.status)) {
+      await stopStreamProcess(entry, 'Server dimatikan.');
     }
   }
   process.exit(0);
@@ -1376,10 +2081,11 @@ function shutdownAll() {
 process.on('SIGINT', shutdownAll);
 process.on('SIGTERM', shutdownAll);
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, '0.0.0.0', async () => {
+  await cleanupOrphanFfmpegOnWindows();
   console.log('');
   console.log('====================================================');
-  console.log('  KangBas Live Stream Server v2 AKTIF');
+  console.log('  KangBas Live Stream Server v4 (Stabil RTMP/RTMPS)');
   console.log('  URL Lokal   : http://localhost:' + PORT);
   console.log('  Web Utama   : https://kangbas.my.id');
   console.log('  Folder Video: ' + VIDEOS_DIR);

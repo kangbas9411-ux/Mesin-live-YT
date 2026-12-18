@@ -51,8 +51,8 @@ function sanitizeFfmpegError(raw: string, secrets: string[]): string {
       sanitized = sanitized.split(secret).join('[REDACTED]');
     }
   }
-  sanitized = sanitized.replace(/rtmp:\/\/[^\s]+/gi, 'rtmp://a.rtmp.youtube.com/live2/[REDACTED]');
-  return sanitized.trim().slice(-240);
+  sanitized = sanitized.replace(/rtmps?:\/\/[^\s]+/gi, 'rtmp://a.rtmp.youtube.com/live2/[REDACTED]');
+  return sanitized.trim().slice(-400);
 }
 
 function stopSessionStream(sessionId: string): boolean {
@@ -429,7 +429,8 @@ async function startServer() {
         proc.stderr?.on('data', (chunk: Buffer) => {
           const safeChunk = sanitizeFfmpegError(chunk.toString('utf8'), secretsToRedact);
           if (safeChunk) {
-            session.lastError = safeChunk;
+            const combined = session.lastError ? `${session.lastError} | ${safeChunk}` : safeChunk;
+            session.lastError = combined.slice(-400);
           }
         });
 

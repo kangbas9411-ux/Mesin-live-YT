@@ -195,7 +195,7 @@ export function ControlPanel({
           type="button"
           onClick={onStartLive}
           disabled={isLive || startingLive || !driveUrl.trim() || !streamKey.trim()}
-          className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-[#169B56] hover:bg-[#1BB163] disabled:bg-[#157543] disabled:text-emerald-50 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
+          className="min-h-[46px] inline-flex items-center justify-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-bold text-white bg-[#169B56] hover:bg-[#1BB163] disabled:bg-[#157543] disabled:text-emerald-50 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
         >
           {startingLive ? (
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -209,7 +209,7 @@ export function ControlPanel({
           type="button"
           onClick={onStopLive}
           disabled={!isLive || stoppingLive}
-          className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-[#C83737] hover:bg-[#DC4343] disabled:bg-[#8E2B2B] disabled:text-red-50 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
+          className="min-h-[46px] inline-flex items-center justify-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-bold text-white bg-[#C83737] hover:bg-[#DC4343] disabled:bg-[#8E2B2B] disabled:text-red-50 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap"
         >
           {stoppingLive ? (
             <Loader2 className="w-4 h-4 animate-spin" />
