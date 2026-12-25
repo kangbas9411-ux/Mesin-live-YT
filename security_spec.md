@@ -6,6 +6,7 @@
 3. Non-admin users can NEVER decrease `trialSecondsUsed`, NEVER revert `trialExhausted` from `true` back to `false`, NEVER set `subscriptionStatus` to `'active'`, and NEVER modify `subscriptionExpiresAt`.
 4. Only admins can modify `/appConfig/settings`, list all `/users`, approve/reject `/paymentRequests`, or grant `subscriptionStatus == 'active'` and extend `subscriptionExpiresAt`.
 5. Payment requests (`paymentRequests/{requestId}`) must match the caller's `request.auth.uid`, start with `status == 'pending'`, and cannot be self-approved by the requester.
+6. Active live session metadata (`liveSessions/{userId}`) NEVER contains `streamKey` (Stream Keys are stored only in AES-256-GCM encrypted backend storage), is strictly owner-only (`get`, `create`, `update`, `delete` allowed ONLY for `isVerifiedEmail() && isOwner(userId)`), `allow list: if false`, and deleted immediately when STOP is pressed.
 
 ## 2. Adversarial Payloads ("Dirty Dozen")
 1. Non-admin creates `/users/{uid}` with `subscriptionStatus: "active"` -> DENIED.
@@ -19,4 +20,4 @@
 9. User creates `paymentRequests/{id}` with `status: "approved"` -> DENIED.
 10. User updates own `paymentRequests/{id}` to `status: "approved"` -> DENIED.
 11. User reads another user's `paymentRequests/{id}` -> DENIED.
-12. Attacker supplies a 2KB oversized string in `senderName` or document ID -> DENIED.
+12. Attacker or admin attempts `get`/`list` on `/liveSessions/{otherUid}` or attempts to write a shadow `streamKey` field into `/liveSessions/{uid}` -> DENIED.

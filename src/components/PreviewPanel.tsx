@@ -1,11 +1,15 @@
 import { useState } from 'react';
 import { Download, ExternalLink, Film, RefreshCw } from 'lucide-react';
 import type { DriveInspectResult } from '../../shared/mediaHandlers';
+import type { StreamHealthLevel } from '../types/stream';
 
 interface PreviewPanelProps {
   driveResult: DriveInspectResult | null;
   testingLink: boolean;
   errorMsg: string;
+  isLive?: boolean;
+  healthLevel?: StreamHealthLevel;
+  healthHint?: string;
 }
 
 function formatBytes(bytes: number | null): string {
@@ -23,13 +27,16 @@ export function PreviewPanel({
   driveResult,
   testingLink,
   errorMsg,
+  isLive = false,
+  healthLevel = 'idle',
+  healthHint = '',
 }: PreviewPanelProps) {
   const [reloadNonce, setReloadNonce] = useState(0);
 
   return (
     <section className="bg-[#151E2E] border border-slate-700 rounded-2xl overflow-hidden flex flex-col shadow-lg">
       {/* Header Pratinjau */}
-      <div className="px-4 py-3 border-b border-slate-700 flex items-center justify-between gap-4 bg-[#182235]">
+      <div className="px-4 py-3 border-b border-slate-700 flex items-center justify-between gap-3 bg-[#182235]">
         <div className="min-w-0">
           <h2 className="text-sm font-bold text-white">Pratinjau Video Google Drive</h2>
           <p className="text-xs text-slate-300 truncate mt-0.5">
@@ -39,16 +46,48 @@ export function PreviewPanel({
           </p>
         </div>
 
-        {driveResult && (
-          <button
-            type="button"
-            onClick={() => setReloadNonce((n) => n + 1)}
-            aria-label="Muat ulang pratinjau"
-            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center px-3 py-1.5 text-xs font-medium bg-[#090F1C] border border-slate-600 text-white rounded-lg hover:bg-slate-800 transition-colors shrink-0"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {isLive && healthLevel !== 'idle' && (
+            <div
+              title={healthHint || 'Status koneksi live ke YouTube'}
+              className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-bold whitespace-nowrap ${
+                healthLevel === 'good'
+                  ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                  : healthLevel === 'poor'
+                  ? 'bg-amber-950/70 border-amber-400/70 text-amber-300'
+                  : 'bg-slate-900 border-slate-600 text-slate-200'
+              }`}
+            >
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  healthLevel === 'good'
+                    ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                    : healthLevel === 'poor'
+                    ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.95)] animate-pulse'
+                    : 'bg-blue-400 animate-pulse'
+                }`}
+              />
+              <span>
+                {healthLevel === 'good'
+                  ? 'Bagus'
+                  : healthLevel === 'poor'
+                  ? 'Buruk'
+                  : 'Menghubungkan'}
+              </span>
+            </div>
+          )}
+
+          {driveResult && (
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              aria-label="Muat ulang pratinjau"
+              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center px-3 py-1.5 text-xs font-medium bg-[#090F1C] border border-slate-600 text-white rounded-lg hover:bg-slate-800 transition-colors shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 16:9 Preview Viewport */}

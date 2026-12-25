@@ -29,6 +29,7 @@ interface AdminPanelProps {
   adminEmail: string;
   config: AppConfigDoc;
   onNotify: (msg: string) => void;
+  getAuthToken: () => Promise<string | null>;
 }
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
@@ -42,11 +43,17 @@ function formatExpiry(ms: number): string {
   });
 }
 
-export function AdminPanel({ adminEmail, config, onNotify }: AdminPanelProps) {
+export function AdminPanel({ adminEmail, config, onNotify, getAuthToken }: AdminPanelProps) {
   const [users, setUsers] = useState<UserAccountDoc[]>([]);
   const [requests, setRequests] = useState<PaymentRequestDoc[]>([]);
   const [loading, setLoading] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
+
+  const [autoRestartEnabled, setAutoRestartEnabled] = useState(true);
+  const [autoRestartHours, setAutoRestartHours] = useState('10');
+  const [autoRestartSecondsTest, setAutoRestartSecondsTest] = useState('0');
+  const [savingAutoRestart, setSavingAutoRestart] = useState(false);
+  const [autoRestartStatusMsg, setAutoRestartStatusMsg] = useState('');
 
   const [priceIdr, setPriceIdr] = useState(String(config.monthlyPriceIdr));
   const [trialSeconds, setTrialSeconds] = useState(String(config.trialSecondsLimit));
@@ -63,6 +70,39 @@ export function AdminPanel({ adminEmail, config, onNotify }: AdminPanelProps) {
     setQrisImageUrl(config.qrisImageUrl);
     setAdminWhatsapp(config.adminWhatsapp);
   }, [config]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const token = await getAuthToken();
+      if (!token || cancelled) return;
+      try {
+        const res = await fetch('/api/stream/settings', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          settings?: {
+            autoRestartEnabled?: boolean;
+            autoRestartIntervalHours?: number;
+            autoRestartIntervalSeconds?: number;
+          };
+        };
+        if (data.settings && !cancelled) {
+          setAutoRestartEnabled(data.settings.autoRestartEnabled !== false);
+          const hrs = data.settings.autoRestartIntervalHours ?? 10;
+          const secs = data.settings.autoRestartIntervalSeconds ?? 36000;
+          setAutoRestartHours(String(hrs >= 1 ? hrs : 10));
+          setAutoRestartSecondsTest(secs < 3600 ? String(secs) : '0');
+        }
+      } catch {
+        // Ignore initial relay settings read failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getAuthToken]);
 
   useEffect(() => {
     const unsubUsers = onSnapshot(
@@ -121,6 +161,56 @@ export function AdminPanel({ adminEmail, config, onNotify }: AdminPanelProps) {
       handleFirestoreError(error, OperationType.WRITE, 'appConfig/settings');
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleSaveAutoRestart = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingAutoRestart(true);
+    setAutoRestartStatusMsg('');
+    try {
+      const token = await getAuthToken();
+      if (!token) {
+        setAutoRestartStatusMsg('Token autentikasi tidak tersedia.');
+        return;
+      }
+      const testSec = Number(autoRestartSecondsTest);
+      const hrs = Math.max(0.25, Number(autoRestartHours) || 10);
+      const payload =
+        Number.isFinite(testSec) && testSec >= 15
+          ? { autoRestartEnabled, autoRestartIntervalSeconds: Math.round(testSec) }
+          : { autoRestartEnabled, autoRestartIntervalHours: hrs };
+
+      const res = await fetch('/api/stream/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        settings?: {
+          autoRestartIntervalHours?: number;
+          autoRestartIntervalSeconds?: number;
+        };
+      };
+      if (!res.ok) {
+        setAutoRestartStatusMsg(data.error || 'Gagal menyimpan pengaturan auto-restart server.');
+        return;
+      }
+      const msg =
+        data.settings && (data.settings.autoRestartIntervalSeconds ?? 36000) < 3600
+          ? `Pengaturan auto-restart server disimpan (${data.settings.autoRestartIntervalSeconds} detik).`
+          : `Pengaturan auto-restart server disimpan (${data.settings?.autoRestartIntervalHours ?? hrs} jam).`;
+      setAutoRestartStatusMsg(msg);
+      onNotify(msg);
+    } catch {
+      setAutoRestartStatusMsg('Gagal menghubungi server untuk menyimpan pengaturan auto-restart.');
+    } finally {
+      setSavingAutoRestart(false);
     }
   };
 
@@ -460,6 +550,75 @@ export function AdminPanel({ adminEmail, config, onNotify }: AdminPanelProps) {
         >
           {savingConfig ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
           Simpan Pengaturan Admin
+        </button>
+      </form>
+
+      {/* Pengaturan Batas Auto-Restart Server (Default 10 Jam) */}
+      <form
+        onSubmit={handleSaveAutoRestart}
+        className="bg-[#161F30] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4"
+      >
+        <div>
+          <h2 className="text-sm font-bold text-white">Pengaturan Batas Auto-Restart Server</h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Timer berjalan penuh di server relay agar live 10 jam tetap ter-restart bersih meski browser ditutup.
+          </p>
+        </div>
+
+        <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={autoRestartEnabled}
+            onChange={(e) => setAutoRestartEnabled(e.target.checked)}
+            className="w-4 h-4 rounded border-slate-600 bg-[#0F172A] text-emerald-500"
+          />
+          <span>Aktifkan Auto-Restart Sesi Berkala</span>
+        </label>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="cfg-restart-hrs" className="block text-xs font-semibold text-slate-300">
+              Batas Durasi Auto-Restart (Jam · Default 10)
+            </label>
+            <input
+              id="cfg-restart-hrs"
+              type="number"
+              step="0.5"
+              min={0.5}
+              max={168}
+              value={autoRestartHours}
+              onChange={(e) => setAutoRestartHours(e.target.value)}
+              className="mt-1 w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-[#0F172A] border border-slate-700 rounded-xl text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="cfg-restart-sec" className="block text-xs font-semibold text-slate-300">
+              Override Uji Cepat (Detik · Min 15, 0 = Pakai Jam)
+            </label>
+            <input
+              id="cfg-restart-sec"
+              type="number"
+              min={0}
+              max={86400}
+              value={autoRestartSecondsTest}
+              onChange={(e) => setAutoRestartSecondsTest(e.target.value)}
+              className="mt-1 w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-[#0F172A] border border-slate-700 rounded-xl text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+        </div>
+
+        {autoRestartStatusMsg && (
+          <p className="text-xs text-emerald-300">{autoRestartStatusMsg}</p>
+        )}
+
+        <button
+          type="submit"
+          disabled={savingAutoRestart}
+          className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-xl transition-colors"
+        >
+          {savingAutoRestart ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+          Simpan Batas Auto-Restart
         </button>
       </form>
     </div>

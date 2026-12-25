@@ -184,6 +184,38 @@ service cloud.firestore {
       && data.reviewedBy is string && data.reviewedBy.size() <= 200;
     }
 
+    function isValidLiveSessionSchema(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'driveUrl',
+        'qualityMode',
+        'relayStreamId',
+        'relayActive',
+        'streamStatus',
+        'startedAtMs',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'driveUrl',
+        'qualityMode',
+        'relayStreamId',
+        'relayActive',
+        'streamStatus',
+        'startedAtMs',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.uid) && data.uid == userId && data.uid == request.auth.uid
+      && data.driveUrl is string && data.driveUrl.size() >= 1 && data.driveUrl.size() <= 1000
+      && data.qualityMode in ['auto', '480p', '720p', '1080p']
+      && data.relayStreamId is string && data.relayStreamId.size() <= 80
+      && data.relayActive is bool
+      && data.streamStatus in ['preparing', 'connecting', 'live']
+      && data.startedAtMs is number && data.startedAtMs >= 0;
+    }
+
     match /test/{docId} {
       allow get: if docId == 'connection';
     }
@@ -229,6 +261,34 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    match /liveSessions/{userId} {
+      allow get: if isVerifiedEmail() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedEmail()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidLiveSessionSchema(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidLiveSessionSchema(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'driveUrl',
+          'qualityMode',
+          'relayStreamId',
+          'relayActive',
+          'streamStatus',
+          'startedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedEmail() && isValidId(userId) && isOwner(userId);
     }
   }
 }

@@ -1,3 +1,4 @@
+import { extractBearerToken, verifyFirebaseIdToken } from '../shared/firebaseAuthVerify';
 import {
   buildDriveFfmpegUrl,
   buildDriveUrls,
@@ -192,21 +193,187 @@ export default {
       }
     }
 
+    if (path === '/api/stream/active' && request.method === 'GET') {
+      const token = extractBearerToken(request.headers.get('Authorization'));
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified) {
+        return Response.json(
+          { ok: false, error: 'Autentikasi Firebase diperlukan untuk memulihkan sesi.' },
+          { status: 401 }
+        );
+      }
+
+      const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      if (!relayBase) {
+        return Response.json({
+          ok: true,
+          active: false,
+          relayActive: false,
+          backendUnavailable: false,
+          session: null,
+        });
+      }
+
+      try {
+        const relayRes = await fetch(
+          `${relayBase}/api/streams/active?ownerUid=${encodeURIComponent(verified.uid)}`,
+          {
+            method: 'GET',
+            headers: buildRelayHeaders(env.STREAM_RELAY_SECRET),
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+
+        if (!relayRes.ok) {
+          return Response.json(
+            {
+              ok: false,
+              backendUnavailable: true,
+              error: `Server relay belum merespons (HTTP ${relayRes.status}). Data sesi aktif tidak dihapus.`,
+            },
+            { status: 503 }
+          );
+        }
+
+        const data = (await relayRes.json()) as {
+          found?: boolean;
+          settings?: Record<string, unknown>;
+          session?: Record<string, unknown> | null;
+        };
+
+        if (!data.found || !data.session) {
+          return Response.json({
+            ok: true,
+            active: false,
+            relayActive: true,
+            backendUnavailable: false,
+            settings: data.settings ?? null,
+            session: null,
+          });
+        }
+
+        return Response.json({
+          ok: true,
+          active: true,
+          relayActive: true,
+          backendUnavailable: false,
+          settings: data.settings ?? null,
+          session: data.session,
+        });
+      } catch {
+        return Response.json(
+          {
+            ok: false,
+            backendUnavailable: true,
+            error: 'Server relay sedang tidak terjangkau. Data sesi aktif tidak dihapus.',
+          },
+          { status: 503 }
+        );
+      }
+    }
+
+    if (path === '/api/stream/settings' && request.method === 'GET') {
+      const token = extractBearerToken(request.headers.get('Authorization'));
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified) {
+        return Response.json({ ok: false, error: 'Autentikasi diperlukan.' }, { status: 401 });
+      }
+      const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      if (!relayBase) {
+        return Response.json({
+          ok: true,
+          settings: {
+            autoRestartEnabled: true,
+            autoRestartIntervalMs: 36000000,
+            autoRestartIntervalHours: 10,
+            autoRestartIntervalSeconds: 36000,
+          },
+        });
+      }
+      try {
+        const relayRes = await fetch(`${relayBase}/api/streams/settings`, {
+          method: 'GET',
+          headers: buildRelayHeaders(env.STREAM_RELAY_SECRET),
+          signal: AbortSignal.timeout(7000),
+        });
+        const data = await relayRes.json().catch(() => ({}));
+        return Response.json(data, { status: relayRes.status });
+      } catch {
+        return Response.json({ ok: false, error: 'Gagal menghubungi server relay.' }, { status: 503 });
+      }
+    }
+
+    if (path === '/api/stream/settings' && request.method === 'POST') {
+      const token = extractBearerToken(request.headers.get('Authorization'));
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified || !verified.isAdmin) {
+        return Response.json(
+          { ok: false, error: 'Hanya admin terverifikasi yang dapat mengubah pengaturan auto-restart server.' },
+          { status: verified ? 403 : 401 }
+        );
+      }
+      const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      if (!relayBase) {
+        return Response.json({ ok: false, error: 'Server relay belum dikonfigurasi.' }, { status: 400 });
+      }
+      try {
+        const body = await request.json();
+        const relayRes = await fetch(`${relayBase}/api/streams/settings`, {
+          method: 'POST',
+          headers: buildRelayHeaders(env.STREAM_RELAY_SECRET),
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(8000),
+        });
+        const data = await relayRes.json().catch(() => ({}));
+        return Response.json(data, { status: relayRes.status });
+      } catch {
+        return Response.json({ ok: false, error: 'Gagal menyimpan pengaturan auto-restart.' }, { status: 503 });
+      }
+    }
+
     if (path === '/api/stream/start' && request.method === 'POST') {
       try {
+        const token = extractBearerToken(request.headers.get('Authorization'));
+        const verified = await verifyFirebaseIdToken(token);
+        if (!verified) {
+          return Response.json(
+            { error: 'Sesi login Firebase tidak valid. Silakan muat ulang atau masuk kembali.' },
+            { status: 401 }
+          );
+        }
+
         const body = (await request.json()) as {
+          ownerUid?: unknown;
           driveUrl?: unknown;
           streamKey?: unknown;
-          qualityMode?: unknown;
           sessionId?: unknown;
+          qualityMode?: unknown;
         };
+        const requestedOwnerUid =
+          typeof body?.ownerUid === 'string' ? body.ownerUid.trim() : '';
         const driveUrl = typeof body?.driveUrl === 'string' ? body.driveUrl.trim() : '';
         const streamKey = typeof body?.streamKey === 'string' ? body.streamKey.trim() : '';
+        const requestedSessionId =
+          typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
         const qualityPreset = getStreamQualityPreset(body?.qualityMode);
+
+        if (!requestedOwnerUid || !streamKey || !driveUrl) {
+          return Response.json(
+            { error: 'ownerUid, streamKey, dan driveUrl wajib diisi.' },
+            { status: 400 }
+          );
+        }
+
+        if (!verified.uid || requestedOwnerUid !== verified.uid) {
+          return Response.json(
+            { error: 'ownerUid tidak sesuai dengan akun Firebase yang sedang login.' },
+            { status: 403 }
+          );
+        }
+
+        const ownerUid = verified.uid;
         const sessionId =
-          typeof body?.sessionId === 'string' && body.sessionId.trim()
-            ? body.sessionId.trim().slice(0, 128)
-            : 'default';
+          requestedSessionId && requestedSessionId === ownerUid ? requestedSessionId : ownerUid;
 
         const fileId = extractDriveFileId(driveUrl);
         if (!fileId) {
@@ -234,11 +401,13 @@ export default {
             method: 'POST',
             headers,
             body: JSON.stringify({
-              title: `AMAN LIVE YOUTUBE (${sessionId.slice(0, 12)})`,
+              title: `AMAN LIVE YOUTUBE (${ownerUid.slice(0, 12)})`,
               streamKey,
+              driveUrl,
               sourceType: 'url',
               sourceUrl,
               fileId,
+              ownerUid,
               sessionId,
               autoDownload: true,
               replaceExisting: true,
@@ -260,26 +429,22 @@ export default {
             signal: AbortSignal.timeout(20000),
           });
 
-          if (relayRes.status === 404) {
-            const legacyRes = await fetch(`${relayBase}/api/stream/start`, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                driveUrl,
-                streamKey,
-                qualityMode: qualityPreset.mode,
-                sessionId,
-              }),
-              signal: AbortSignal.timeout(15000),
-            });
-            const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<string, unknown>;
-            return Response.json(legacyData, { status: legacyRes.status });
-          }
-
           const relayData = (await relayRes.json().catch(() => ({}))) as {
             ok?: boolean;
             error?: string;
-            stream?: { id?: string; startedAt?: string; status?: string };
+            stream?: {
+              id?: string;
+              startedAt?: string;
+              status?: string;
+              lifecycleStatus?: string;
+              sessionStartedAtMs?: number;
+              cycleStartedAtMs?: number;
+              nextRestartAtMs?: number | null;
+              remainingRestartSeconds?: number | null;
+              autoRestartEnabled?: boolean;
+              autoRestartIntervalMs?: number;
+              autoRestartCount?: number;
+            };
           };
 
           if (!relayRes.ok) {
@@ -305,23 +470,27 @@ export default {
           }
 
           const relayStreamId = sanitizeRelayStreamId(relayData?.stream?.id);
-          let streamStatus = relayData?.stream?.status || 'live';
+          let streamStatus = relayData?.stream?.status || 'preparing';
+          let lifecycleStatus = relayData?.stream?.lifecycleStatus || 'MEMULIHKAN SESI';
           let startMessage = `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`;
 
-          // Verify FFmpeg did not immediately exit with an error right after spawn
           if (relayStreamId) {
             await new Promise((resolve) => setTimeout(resolve, 1600));
             try {
-              const verifyRes = await fetch(`${relayBase}/api/streams`, {
-                method: 'GET',
-                headers,
-                signal: AbortSignal.timeout(5000),
-              });
+              const verifyRes = await fetch(
+                `${relayBase}/api/streams?ownerUid=${encodeURIComponent(ownerUid)}`,
+                {
+                  method: 'GET',
+                  headers,
+                  signal: AbortSignal.timeout(5000),
+                }
+              );
               if (verifyRes.ok) {
                 const verifyJson = (await verifyRes.json()) as {
                   streams?: Array<{
                     id?: string;
                     status?: string;
+                    lifecycleStatus?: string;
                     lastLog?: string;
                     error?: string;
                   }>;
@@ -340,6 +509,7 @@ export default {
                 }
                 if (matched?.status === 'preparing' || matched?.status === 'connecting') {
                   streamStatus = matched.status;
+                  lifecycleStatus = matched.lifecycleStatus || 'MEMULIHKAN SESI';
                   startMessage =
                     matched.lastLog ||
                     (matched.status === 'connecting'
@@ -347,10 +517,11 @@ export default {
                       : 'Mengunduh video Google Drive ke server agar siaran stabil tanpa putus...');
                 } else if (matched?.status) {
                   streamStatus = matched.status;
+                  lifecycleStatus = matched.lifecycleStatus || 'LIVE AKTIF';
                 }
               }
             } catch {
-              // Ignore verification probe timeout and allow active session
+              // Ignore verification probe timeout
             }
           }
 
@@ -359,6 +530,14 @@ export default {
             relayActive: true,
             relayStreamId,
             streamStatus,
+            lifecycleStatus,
+            sessionStartedAtMs: relayData?.stream?.sessionStartedAtMs || Date.now(),
+            cycleStartedAtMs: relayData?.stream?.cycleStartedAtMs || Date.now(),
+            nextRestartAtMs: relayData?.stream?.nextRestartAtMs ?? null,
+            remainingRestartSeconds: relayData?.stream?.remainingRestartSeconds ?? null,
+            autoRestartEnabled: relayData?.stream?.autoRestartEnabled ?? true,
+            autoRestartIntervalMs: relayData?.stream?.autoRestartIntervalMs ?? 36000000,
+            autoRestartCount: relayData?.stream?.autoRestartCount ?? 0,
             fileId,
             previewUrl,
             qualityMode: qualityPreset.mode,
@@ -371,11 +550,12 @@ export default {
           ok: true,
           relayActive: false,
           relayStreamId: null,
+          lifecycleStatus: 'LIVE AKTIF',
+          sessionStartedAtMs: Date.now(),
           fileId,
           previewUrl,
           startedAt: new Date().toISOString(),
-          message:
-            'Pratinjau & timer siaran aktif (mode Worker tanpa VPS relay).',
+          message: 'Pratinjau & timer siaran aktif (mode Worker tanpa VPS relay).',
         });
       } catch {
         return Response.json(
@@ -386,100 +566,114 @@ export default {
     }
 
     if (path === '/api/stream/stop' && request.method === 'POST') {
-      try {
-        let sessionId = 'default';
-        let relayStreamId: string | null = null;
-        try {
-          const body = (await request.json()) as {
-            sessionId?: unknown;
-            relayStreamId?: unknown;
-          };
-          if (typeof body?.sessionId === 'string' && body.sessionId.trim()) {
-            sessionId = body.sessionId.trim().slice(0, 128);
-          }
-          relayStreamId = sanitizeRelayStreamId(body?.relayStreamId);
-        } catch {
-          // Allow empty POST body
-        }
-
-        const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
-        if (relayBase) {
-          const headers = buildRelayHeaders(env.STREAM_RELAY_SECRET);
-
-          if (relayStreamId) {
-            const relayRes = await fetch(`${relayBase}/api/streams/stop`, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ id: relayStreamId }),
-            signal: AbortSignal.timeout(10000),
-          });
-
-            if (relayRes.status !== 404) {
-              const relayData = (await relayRes.json().catch(() => ({}))) as {
-                ok?: boolean;
-                error?: string;
-                stoppedIds?: string[];
-              };
-              if (!relayRes.ok) {
-                return Response.json(
-                  {
-                    error:
-                      relayData?.error ||
-                      `Server relay gagal menghentikan siaran (HTTP ${relayRes.status}).`,
-                  },
-                  { status: relayRes.status }
-                );
-              }
-              return Response.json({
-                ok: true,
-                stoppedIds: relayData?.stoppedIds ?? [relayStreamId],
-                stoppedAt: new Date().toISOString(),
-                message: 'Siaran dihentikan.',
-              });
-            }
-          }
-
-          const legacyRes = await fetch(`${relayBase}/api/stream/stop`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ sessionId }),
-            signal: AbortSignal.timeout(10000),
-          });
-          if (legacyRes.ok) {
-            const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<
-              string,
-              unknown
-            >;
-            return Response.json(legacyData, { status: legacyRes.status });
-          }
-        }
-      } catch {
-        // Fallback response below
+      const token = extractBearerToken(request.headers.get('Authorization'));
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified) {
+        return Response.json(
+          { error: 'Sesi login Firebase tidak valid untuk menghentikan siaran.' },
+          { status: 401 }
+        );
       }
 
-      return Response.json({
-        ok: true,
-        stoppedAt: new Date().toISOString(),
-        message: 'Siaran dihentikan.',
-      });
+      let relayStreamId: string | null = null;
+      try {
+        const body = (await request.json()) as {
+          relayStreamId?: unknown;
+        };
+        relayStreamId = sanitizeRelayStreamId(body?.relayStreamId);
+      } catch {
+        // Allow empty POST body
+      }
+
+      const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
+      if (!relayBase) {
+        return Response.json({
+          ok: true,
+          lifecycleStatus: 'STOP MANUAL',
+          stoppedAt: new Date().toISOString(),
+          message: 'Siaran dihentikan manual dan sesi dibersihkan.',
+        });
+      }
+
+      try {
+        const headers = buildRelayHeaders(env.STREAM_RELAY_SECRET);
+        const relayRes = await fetch(`${relayBase}/api/streams/stop`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            id: relayStreamId,
+            ownerUid: verified.uid,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+
+        const relayData = (await relayRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          stoppedIds?: string[];
+          lifecycleStatus?: string;
+        };
+
+        if (!relayRes.ok) {
+          return Response.json(
+            {
+              error:
+                relayData?.error ||
+                `Server relay gagal menghentikan siaran (HTTP ${relayRes.status}).`,
+            },
+            { status: relayRes.status }
+          );
+        }
+
+        return Response.json({
+          ok: true,
+          stoppedIds: relayData?.stoppedIds ?? (relayStreamId ? [relayStreamId] : []),
+          lifecycleStatus: relayData?.lifecycleStatus || 'STOP MANUAL',
+          stoppedAt: new Date().toISOString(),
+          message: 'Siaran dihentikan manual. Jadwal auto-restart dan Stream Key telah dihapus.',
+        });
+      } catch {
+        return Response.json(
+          {
+            error:
+              'Server relay tidak merespons perintah STOP. Sesi tidak dihapus sebelum relay mengonfirmasi berhenti.',
+          },
+          { status: 503 }
+        );
+      }
     }
 
     if (path === '/api/stream/health' && request.method === 'GET') {
+      const token = extractBearerToken(request.headers.get('Authorization'));
+      const verified = await verifyFirebaseIdToken(token);
+      if (!verified) {
+        return Response.json({ ok: false, error: 'Autentikasi diperlukan.' }, { status: 401 });
+      }
+
       const relayBase = normalizeRelayBase(env.STREAM_RELAY_URL);
       const relayStreamId = sanitizeRelayStreamId(url.searchParams.get('relayStreamId'));
-      if (!relayBase || !relayStreamId) {
+      if (!relayBase) {
         return Response.json({ ok: true, relayActive: false, alive: null, status: 'preview' });
       }
 
       try {
         const headers = buildRelayHeaders(env.STREAM_RELAY_SECRET);
-        const verifyRes = await fetch(`${relayBase}/api/streams`, {
-          method: 'GET',
-          headers,
-          signal: AbortSignal.timeout(6000),
-        });
+        const verifyRes = await fetch(
+          `${relayBase}/api/streams?ownerUid=${encodeURIComponent(verified.uid)}`,
+          {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(6000),
+          }
+        );
         if (!verifyRes.ok) {
-          return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
+          return Response.json({
+            ok: false,
+            relayActive: true,
+            backendUnavailable: true,
+            alive: null,
+            status: 'unknown',
+          });
         }
         const verifyJson = (await verifyRes.json()) as {
           system?: {
@@ -491,13 +685,27 @@ export default {
           };
           streams?: Array<{
             id?: string;
+            ownerUid?: string;
             status?: string;
+            lifecycleStatus?: string;
             youtubeConnection?: string;
             activeTier?: string | null;
             resolution?: string;
             fps?: number;
             videoBitrateKbps?: number;
             reconnectAttempts?: number;
+            sessionStartedAtMs?: number;
+            cycleStartedAtMs?: number;
+            nextRestartAtMs?: number | null;
+            remainingRestartSeconds?: number | null;
+            autoRestartEnabled?: boolean;
+            autoRestartIntervalMs?: number;
+            autoRestartCount?: number;
+            autoRestartState?: string;
+            lastRestartAtMs?: number | null;
+            lastRestartError?: string | null;
+            ffmpegRunning?: boolean;
+            ffmpegPid?: number | null;
             error?: string;
             lastLog?: string;
             lastError?: string;
@@ -520,34 +728,26 @@ export default {
             } | null;
           }>;
         };
-        const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
+
+        const streamsForUser = Array.isArray(verifyJson.streams) ? verifyJson.streams : [];
+        const matched =
+          streamsForUser.find((s) => s.ownerUid === verified.uid && ['preparing', 'connecting', 'live'].includes(s.status || '')) ||
+          (relayStreamId ? streamsForUser.find((s) => s.id === relayStreamId) : undefined) ||
+          streamsForUser.find((s) => s.ownerUid === verified.uid);
+
         if (!matched || matched.status === 'error' || matched.status === 'stopped') {
           return Response.json({
             ok: true,
             relayActive: true,
             alive: false,
             status: matched?.status || 'stopped',
+            lifecycleStatus:
+              matched?.lifecycleStatus || (matched?.status === 'error' ? 'AUTO-RESTART GAGAL' : 'STOP MANUAL'),
             error:
               matched?.error ||
               matched?.lastError ||
               matched?.lastLog ||
               'Proses FFmpeg terputus atau berhenti di server relay.',
-          });
-        }
-
-        if (matched.status === 'preparing' || matched.status === 'connecting') {
-          return Response.json({
-            ok: true,
-            relayActive: true,
-            alive: true,
-            status: matched.status,
-            detail:
-              matched.lastLog ||
-              matched.youtubeConnection ||
-              (matched.status === 'connecting'
-                ? 'Menghubungkan aliran video ke YouTube Live...'
-                : 'Mengunduh & memeriksa file video Google Drive di server Windows 10...'),
-            error: null,
           });
         }
 
@@ -576,6 +776,56 @@ export default {
         const reconnects = matched.reconnectAttempts ?? 0;
         const drops = typeof m?.dropFrames === 'number' ? m.dropFrames : 0;
 
+        const monitoringPayload = {
+          youtubeConnection: ytState,
+          streamStatus: matched.status || 'live',
+          lifecycleStatus: matched.lifecycleStatus || 'LIVE AKTIF',
+          activeTier: matched.activeTier || null,
+          resolution: matched.resolution || null,
+          fps: fpsVal,
+          bitrateKbps: bitrateVal,
+          bufsizeKbps: m?.bufsizeKbps ?? null,
+          speed: speedVal,
+          uploadMbps: sys?.uploadMbps ?? null,
+          cpuPercent: sys?.cpuPercent ?? null,
+          ramUsedMb: sys?.ramUsedMb ?? null,
+          ramTotalMb: sys?.ramTotalMb ?? null,
+          ramUsedPercent: sys?.ramUsedPercent ?? null,
+          reconnectAttempts: reconnects,
+          dropFrames: drops,
+          sessionStartedAtMs: matched.sessionStartedAtMs ?? null,
+          cycleStartedAtMs: matched.cycleStartedAtMs ?? null,
+          nextRestartAtMs: matched.nextRestartAtMs ?? null,
+          remainingRestartSeconds: matched.remainingRestartSeconds ?? null,
+          autoRestartEnabled: matched.autoRestartEnabled ?? true,
+          autoRestartIntervalMs: matched.autoRestartIntervalMs ?? 36000000,
+          autoRestartCount: matched.autoRestartCount ?? 0,
+          autoRestartState: matched.autoRestartState ?? 'idle',
+          lastRestartAtMs: matched.lastRestartAtMs ?? null,
+          lastRestartError: matched.lastRestartError ?? null,
+          ffmpegRunning: Boolean(matched.ffmpegRunning),
+          ffmpegPid: matched.ffmpegPid ?? null,
+          relayReachable: true,
+        };
+
+        if (matched.status === 'preparing' || matched.status === 'connecting') {
+          return Response.json({
+            ok: true,
+            relayActive: true,
+            alive: true,
+            status: matched.status,
+            lifecycleStatus: matched.lifecycleStatus || 'MEMULIHKAN SESI',
+            detail:
+              matched.lastLog ||
+              matched.youtubeConnection ||
+              (matched.status === 'connecting'
+                ? 'Menghubungkan aliran video ke YouTube Live...'
+                : 'Mengunduh & memeriksa file video Google Drive di server Windows 10...'),
+            monitoring: monitoringPayload,
+            error: null,
+          });
+        }
+
         const parts = [
           `YouTube: ${ytState}`,
           `Status: ${(matched.status || 'live').toUpperCase()}`,
@@ -600,29 +850,20 @@ export default {
           relayActive: true,
           alive: true,
           status: matched.status || 'live',
+          lifecycleStatus: matched.lifecycleStatus || 'LIVE AKTIF',
           detail,
           metrics: m ?? null,
-          monitoring: {
-            youtubeConnection: ytState,
-            streamStatus: matched.status || 'live',
-            activeTier: matched.activeTier || null,
-            resolution: matched.resolution || null,
-            fps: fpsVal,
-            bitrateKbps: bitrateVal,
-            bufsizeKbps: m?.bufsizeKbps ?? null,
-            speed: speedVal,
-            uploadMbps: sys?.uploadMbps ?? null,
-            cpuPercent: sys?.cpuPercent ?? null,
-            ramUsedMb: sys?.ramUsedMb ?? null,
-            ramTotalMb: sys?.ramTotalMb ?? null,
-            ramUsedPercent: sys?.ramUsedPercent ?? null,
-            reconnectAttempts: reconnects,
-            dropFrames: drops,
-          },
+          monitoring: monitoringPayload,
           error: null,
         });
       } catch {
-        return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
+        return Response.json({
+          ok: false,
+          relayActive: true,
+          backendUnavailable: true,
+          alive: null,
+          status: 'unknown',
+        });
       }
     }
 

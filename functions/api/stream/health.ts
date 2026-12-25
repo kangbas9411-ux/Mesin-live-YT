@@ -1,3 +1,5 @@
+import { extractBearerToken, verifyFirebaseIdToken } from '../../../shared/firebaseAuthVerify';
+
 interface Env {
   STREAM_RELAY_URL?: string;
   STREAM_RELAY_SECRET?: string;
@@ -16,18 +18,24 @@ function sanitizeRelayStreamId(raw: unknown): string | null {
 }
 
 export async function onRequestGet(context: PagesContext): Promise<Response> {
+  const token = extractBearerToken(context.request.headers.get('Authorization'));
+  const verified = await verifyFirebaseIdToken(token);
+  if (!verified) {
+    return Response.json({ ok: false, error: 'Autentikasi diperlukan.' }, { status: 401 });
+  }
+
   const url = new URL(context.request.url);
   const relayRaw = context.env.STREAM_RELAY_URL?.trim();
   const relayStreamId = sanitizeRelayStreamId(url.searchParams.get('relayStreamId'));
 
-  if (!relayRaw || !relayStreamId) {
+  if (!relayRaw) {
     return Response.json({ ok: true, relayActive: false, alive: null, status: 'preview' });
   }
 
   try {
     const parsed = new URL(relayRaw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return Response.json({ ok: true, relayActive: false, alive: null, status: 'preview' });
+      return Response.json({ ok: false, backendUnavailable: true, alive: null, status: 'unknown' }, { status: 503 });
     }
     const relayBase = parsed.origin + parsed.pathname.replace(/\/+$/, '');
     const headers: Record<string, string> = {
@@ -41,13 +49,22 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
       headers['Authorization'] = `Bearer ${secret}`;
     }
 
-    const verifyRes = await fetch(`${relayBase}/api/streams`, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(6000),
-    });
+    const verifyRes = await fetch(
+      `${relayBase}/api/streams?ownerUid=${encodeURIComponent(verified.uid)}`,
+      {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(6000),
+      }
+    );
     if (!verifyRes.ok) {
-      return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
+      return Response.json({
+        ok: false,
+        relayActive: true,
+        backendUnavailable: true,
+        alive: null,
+        status: 'unknown',
+      });
     }
 
     const verifyJson = (await verifyRes.json()) as {
@@ -60,13 +77,27 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
       };
       streams?: Array<{
         id?: string;
+        ownerUid?: string;
         status?: string;
+        lifecycleStatus?: string;
         youtubeConnection?: string;
         activeTier?: string | null;
         resolution?: string;
         fps?: number;
         videoBitrateKbps?: number;
         reconnectAttempts?: number;
+        sessionStartedAtMs?: number;
+        cycleStartedAtMs?: number;
+        nextRestartAtMs?: number | null;
+        remainingRestartSeconds?: number | null;
+        autoRestartEnabled?: boolean;
+        autoRestartIntervalMs?: number;
+        autoRestartCount?: number;
+        autoRestartState?: string;
+        lastRestartAtMs?: number | null;
+        lastRestartError?: string | null;
+        ffmpegRunning?: boolean;
+        ffmpegPid?: number | null;
         error?: string;
         lastLog?: string;
         lastError?: string;
@@ -89,34 +120,26 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
         } | null;
       }>;
     };
-    const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
+
+    const streamsForUser = Array.isArray(verifyJson.streams) ? verifyJson.streams : [];
+    const matched =
+      streamsForUser.find((s) => s.ownerUid === verified.uid && ['preparing', 'connecting', 'live'].includes(s.status || '')) ||
+      (relayStreamId ? streamsForUser.find((s) => s.id === relayStreamId) : undefined) ||
+      streamsForUser.find((s) => s.ownerUid === verified.uid);
+
     if (!matched || matched.status === 'error' || matched.status === 'stopped') {
       return Response.json({
         ok: true,
         relayActive: true,
         alive: false,
         status: matched?.status || 'stopped',
+        lifecycleStatus:
+          matched?.lifecycleStatus || (matched?.status === 'error' ? 'AUTO-RESTART GAGAL' : 'STOP MANUAL'),
         error:
           matched?.error ||
           matched?.lastError ||
           matched?.lastLog ||
           'Proses FFmpeg terputus atau berhenti di server relay.',
-      });
-    }
-
-    if (matched.status === 'preparing' || matched.status === 'connecting') {
-      return Response.json({
-        ok: true,
-        relayActive: true,
-        alive: true,
-        status: matched.status,
-        detail:
-          matched.lastLog ||
-          matched.youtubeConnection ||
-          (matched.status === 'connecting'
-            ? 'Menghubungkan aliran video ke YouTube Live...'
-            : 'Mengunduh & memeriksa file video Google Drive di server Windows 10...'),
-        error: null,
       });
     }
 
@@ -140,6 +163,56 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
         : 'N/A';
     const reconnects = matched.reconnectAttempts ?? 0;
     const drops = typeof m?.dropFrames === 'number' ? m.dropFrames : 0;
+
+    const monitoringPayload = {
+      youtubeConnection: ytState,
+      streamStatus: matched.status || 'live',
+      lifecycleStatus: matched.lifecycleStatus || 'LIVE AKTIF',
+      activeTier: matched.activeTier || null,
+      resolution: matched.resolution || null,
+      fps: fpsVal,
+      bitrateKbps: bitrateVal,
+      bufsizeKbps: m?.bufsizeKbps ?? null,
+      speed: speedVal,
+      uploadMbps: sys?.uploadMbps ?? null,
+      cpuPercent: sys?.cpuPercent ?? null,
+      ramUsedMb: sys?.ramUsedMb ?? null,
+      ramTotalMb: sys?.ramTotalMb ?? null,
+      ramUsedPercent: sys?.ramUsedPercent ?? null,
+      reconnectAttempts: reconnects,
+      dropFrames: drops,
+      sessionStartedAtMs: matched.sessionStartedAtMs ?? null,
+      cycleStartedAtMs: matched.cycleStartedAtMs ?? null,
+      nextRestartAtMs: matched.nextRestartAtMs ?? null,
+      remainingRestartSeconds: matched.remainingRestartSeconds ?? null,
+      autoRestartEnabled: matched.autoRestartEnabled ?? true,
+      autoRestartIntervalMs: matched.autoRestartIntervalMs ?? 36000000,
+      autoRestartCount: matched.autoRestartCount ?? 0,
+      autoRestartState: matched.autoRestartState ?? 'idle',
+      lastRestartAtMs: matched.lastRestartAtMs ?? null,
+      lastRestartError: matched.lastRestartError ?? null,
+      ffmpegRunning: Boolean(matched.ffmpegRunning),
+      ffmpegPid: matched.ffmpegPid ?? null,
+      relayReachable: true,
+    };
+
+    if (matched.status === 'preparing' || matched.status === 'connecting') {
+      return Response.json({
+        ok: true,
+        relayActive: true,
+        alive: true,
+        status: matched.status,
+        lifecycleStatus: matched.lifecycleStatus || 'MEMULIHKAN SESI',
+        detail:
+          matched.lastLog ||
+          matched.youtubeConnection ||
+          (matched.status === 'connecting'
+            ? 'Menghubungkan aliran video ke YouTube Live...'
+            : 'Mengunduh & memeriksa file video Google Drive di server Windows 10...'),
+        monitoring: monitoringPayload,
+        error: null,
+      });
+    }
 
     const parts = [
       `YouTube: ${ytState}`,
@@ -165,11 +238,19 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
       relayActive: true,
       alive: true,
       status: matched.status || 'live',
+      lifecycleStatus: matched.lifecycleStatus || 'LIVE AKTIF',
       detail,
       metrics: m ?? null,
+      monitoring: monitoringPayload,
       error: null,
     });
   } catch {
-    return Response.json({ ok: true, relayActive: true, alive: null, status: 'unknown' });
+    return Response.json({
+      ok: false,
+      relayActive: true,
+      backendUnavailable: true,
+      alive: null,
+      status: 'unknown',
+    });
   }
 }

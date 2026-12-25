@@ -51,3 +51,64 @@ export interface PaymentRequestDoc {
   createdAt?: unknown;
   updatedAt?: unknown;
 }
+
+export type StreamHealthLevel = 'idle' | 'connecting' | 'good' | 'poor';
+
+export type StreamLifecycleStatus =
+  | 'LIVE AKTIF'
+  | 'MEMULIHKAN SESI'
+  | 'PERSIAPAN AUTO-RESTART'
+  | 'AUTO-RESTART BERHASIL'
+  | 'AUTO-RESTART GAGAL'
+  | 'STOP MANUAL';
+
+export interface StreamMonitoringSnapshot {
+  youtubeConnection?: string | null;
+  streamStatus?: string | null;
+  lifecycleStatus?: StreamLifecycleStatus | string | null;
+  activeTier?: string | null;
+  resolution?: string | null;
+  fps?: number | null;
+  bitrateKbps?: number | null;
+  bufsizeKbps?: number | null;
+  speed?: number | null;
+  uploadMbps?: number | null;
+  cpuPercent?: number | null;
+  ramUsedMb?: number | null;
+  ramTotalMb?: number | null;
+  ramUsedPercent?: number | null;
+  reconnectAttempts?: number | null;
+  dropFrames?: number | null;
+  sessionStartedAtMs?: number | null;
+  cycleStartedAtMs?: number | null;
+  nextRestartAtMs?: number | null;
+  remainingRestartSeconds?: number | null;
+  autoRestartEnabled?: boolean | null;
+  autoRestartIntervalMs?: number | null;
+  autoRestartCount?: number | null;
+  autoRestartState?: 'idle' | 'preparing' | 'restarting' | 'succeeded' | 'failed' | string | null;
+  lastRestartAtMs?: number | null;
+  lastRestartError?: string | null;
+  ffmpegRunning?: boolean | null;
+  ffmpegPid?: number | null;
+  relayReachable?: boolean | null;
+}
+
+export interface ServerAutoRestartSettings {
+  autoRestartEnabled: boolean;
+  autoRestartIntervalMs: number;
+  autoRestartIntervalHours: number;
+  autoRestartIntervalSeconds: number;
+}
+
+export interface LiveSessionDoc {
+  uid: string;
+  driveUrl: string;
+  qualityMode: 'auto' | '480p' | '720p' | '1080p';
+  relayStreamId: string;
+  relayActive: boolean;
+  streamStatus: 'preparing' | 'connecting' | 'live';
+  startedAtMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}

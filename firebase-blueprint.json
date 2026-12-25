@@ -196,6 +196,70 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "LiveSession": {
+      "title": "LiveSession",
+      "description": "Non-secret active live streaming metadata per user only while a stream is running, deleted upon STOP. Stream Keys are stored encrypted on the backend only.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "driveUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Google Drive URL for the active live stream."
+        },
+        "qualityMode": {
+          "type": "string",
+          "enum": ["auto", "480p", "720p", "1080p"],
+          "description": "Selected streaming quality mode."
+        },
+        "relayStreamId": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Active relay stream identifier on the Windows server, or empty string."
+        },
+        "relayActive": {
+          "type": "boolean",
+          "description": "Whether the stream is backed by the PC relay server."
+        },
+        "streamStatus": {
+          "type": "string",
+          "enum": ["preparing", "connecting", "live"],
+          "description": "Current active stream lifecycle state."
+        },
+        "startedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when the live session began."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when live session started."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when live session was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "driveUrl",
+        "qualityMode",
+        "relayStreamId",
+        "relayActive",
+        "streamStatus",
+        "startedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -210,6 +274,10 @@
     "/paymentRequests/{requestId}": {
       "schema": { "$ref": "#/entities/PaymentRequest" },
       "description": "QRIS payment confirmation submissions awaiting admin approval."
+    },
+    "/liveSessions/{userId}": {
+      "schema": { "$ref": "#/entities/LiveSession" },
+      "description": "Private per-user active live streaming session state, deleted when STOP is pressed."
     }
   }
 }

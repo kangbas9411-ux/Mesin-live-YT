@@ -10,7 +10,12 @@ import {
   Square,
 } from 'lucide-react';
 import type { StreamQualityMode } from '../../shared/mediaHandlers';
-import type { StreamStatusCode } from '../types/stream';
+import type {
+  StreamHealthLevel,
+  StreamLifecycleStatus,
+  StreamMonitoringSnapshot,
+  StreamStatusCode,
+} from '../types/stream';
 
 interface ControlPanelProps {
   driveUrl: string;
@@ -30,13 +35,49 @@ interface ControlPanelProps {
   statusDetail: string;
   elapsedSeconds: number;
   accessLabel: string;
+  healthLevel?: StreamHealthLevel;
+  healthHint?: string;
+  lifecycleStatus?: StreamLifecycleStatus | null;
+  sessionStartedAtMs?: number | null;
+  monitoring?: StreamMonitoringSnapshot | null;
+  backendWarning?: string;
 }
 
 function formatDuration(totalSeconds: number): string {
-  const hrs = Math.floor(totalSeconds / 3600);
-  const mins = Math.floor((totalSeconds % 3600) / 60);
-  const secs = totalSeconds % 60;
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
   return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
+}
+
+function formatStartTimestamp(ms?: number | null): string {
+  if (!ms || ms <= 0) return '—';
+  return new Date(ms).toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+function getLifecycleBadgeClass(status?: StreamLifecycleStatus | string | null): string {
+  switch (status) {
+    case 'LIVE AKTIF':
+    case 'AUTO-RESTART BERHASIL':
+      return 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300';
+    case 'MEMULIHKAN SESI':
+    case 'PERSIAPAN AUTO-RESTART':
+      return 'bg-amber-950/70 border-amber-400/50 text-amber-300';
+    case 'AUTO-RESTART GAGAL':
+      return 'bg-red-950/70 border-red-500/60 text-red-300';
+    case 'STOP MANUAL':
+      return 'bg-slate-800 border-slate-600 text-slate-300';
+    default:
+      return 'bg-slate-800 border-slate-600 text-slate-200';
+  }
 }
 
 export function ControlPanel({
@@ -57,6 +98,12 @@ export function ControlPanel({
   statusDetail,
   elapsedSeconds,
   accessLabel,
+  healthLevel = 'idle',
+  healthHint = '',
+  lifecycleStatus = null,
+  sessionStartedAtMs = null,
+  monitoring = null,
+  backendWarning = '',
 }: ControlPanelProps) {
   const [showKey, setShowKey] = useState(false);
 
@@ -70,6 +117,17 @@ export function ControlPanel({
       : statusCode === 'BERHENTI'
       ? 'text-amber-400'
       : 'text-white';
+
+  const effectiveStartMs = monitoring?.sessionStartedAtMs ?? sessionStartedAtMs;
+  const effectiveNextRestartMs = monitoring?.nextRestartAtMs ?? null;
+  const remainingRestartSec =
+    monitoring?.autoRestartEnabled === false
+      ? null
+      : typeof effectiveNextRestartMs === 'number' && effectiveNextRestartMs > 0
+      ? Math.max(0, Math.ceil((effectiveNextRestartMs - Date.now()) / 1000))
+      : typeof monitoring?.remainingRestartSeconds === 'number'
+      ? Math.max(0, monitoring.remainingRestartSeconds)
+      : null;
 
   return (
     <section className="bg-[#151E2E] border border-slate-700 rounded-2xl p-4 sm:p-5 space-y-4 shadow-lg">
@@ -223,9 +281,20 @@ export function ControlPanel({
       {/* Status Box */}
       <div className="space-y-2">
         <div className="bg-[#090F1C] border border-slate-600 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
-          <div className="text-sm text-slate-200 min-w-0">
-            <span>Status: </span>
-            <span className={`font-bold ${statusColorClass}`}>{statusCode}</span>
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <div className="text-sm text-slate-200">
+              <span>Status: </span>
+              <span className={`font-bold ${statusColorClass}`}>{statusCode}</span>
+            </div>
+            {lifecycleStatus && (
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded border ${getLifecycleBadgeClass(
+                  lifecycleStatus
+                )}`}
+              >
+                {lifecycleStatus}
+              </span>
+            )}
           </div>
           {isLive && (
             <span className="font-mono tabular-nums text-xs font-bold text-emerald-400 shrink-0">
@@ -234,12 +303,121 @@ export function ControlPanel({
           )}
         </div>
 
+        {backendWarning && (
+          <div className="rounded-xl px-3.5 py-2.5 border bg-amber-950/45 border-amber-400/55 text-xs text-amber-200">
+            {backendWarning}
+          </div>
+        )}
+
+        {isLive && healthLevel !== 'idle' && (
+          <div
+            className={`rounded-xl px-3.5 py-2.5 border flex items-center justify-between gap-3 ${
+              healthLevel === 'good'
+                ? 'bg-emerald-950/35 border-emerald-500/45'
+                : healthLevel === 'poor'
+                ? 'bg-amber-950/40 border-amber-400/55'
+                : 'bg-[#090F1C] border-slate-600'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                aria-hidden="true"
+                className={`w-3 h-3 rounded-full shrink-0 ${
+                  healthLevel === 'good'
+                    ? 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.95)]'
+                    : healthLevel === 'poor'
+                    ? 'bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.95)] animate-pulse'
+                    : 'bg-blue-400 animate-pulse'
+                }`}
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <span>Kesehatan Live YouTube:</span>
+                  <span
+                    className={
+                      healthLevel === 'good'
+                        ? 'text-emerald-400'
+                        : healthLevel === 'poor'
+                        ? 'text-amber-300'
+                        : 'text-blue-300'
+                    }
+                  >
+                    {healthLevel === 'good'
+                      ? 'BAGUS'
+                      : healthLevel === 'poor'
+                      ? 'BURUK'
+                      : 'MENGHUBUNGKAN'}
+                  </span>
+                </div>
+                {healthHint && (
+                  <p className="text-[11px] text-slate-300 truncate">{healthHint}</p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isLive && (
+          <div className="bg-[#090F1C] border border-slate-700 rounded-xl px-3.5 py-2.5 space-y-1.5 text-[11px] text-slate-300">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+              <div>
+                <span className="text-slate-400">Mulai Sesi: </span>
+                <span className="font-mono text-slate-100">{formatStartTimestamp(effectiveStartMs)}</span>
+              </div>
+              <div>
+                <span className="text-slate-400">Durasi Live: </span>
+                <span className="font-mono text-emerald-300">{formatDuration(elapsedSeconds)}</span>
+              </div>
+              <div>
+                <span className="text-slate-400">Auto-Restart: </span>
+                <span className="font-mono text-amber-300">
+                  {monitoring?.autoRestartEnabled === false
+                    ? 'Nonaktif'
+                    : remainingRestartSec !== null
+                    ? formatDuration(remainingRestartSec)
+                    : 'Menghitung...'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400">Jumlah Restart: </span>
+                <span className="font-mono text-slate-100">{monitoring?.autoRestartCount ?? 0}x</span>
+              </div>
+              <div className="col-span-2 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                <span>
+                  <span className="text-slate-400">FFmpeg: </span>
+                  <span className={monitoring?.ffmpegRunning ? 'text-emerald-300' : 'text-amber-300'}>
+                    {monitoring?.ffmpegRunning ? 'Berjalan' : 'Menyiapkan'}
+                  </span>
+                </span>
+                <span>
+                  <span className="text-slate-400">Relay: </span>
+                  <span
+                    className={
+                      monitoring?.relayReachable === false ? 'text-amber-300' : 'text-emerald-300'
+                    }
+                  >
+                    {monitoring?.relayReachable === false ? 'Tidak Terjangkau' : 'Terhubung'}
+                  </span>
+                </span>
+              </div>
+            </div>
+            {monitoring?.lastRestartError && (
+              <p className="text-[11px] text-red-300">
+                Error auto-restart: {monitoring.lastRestartError}
+              </p>
+            )}
+            <p className="text-[10px] text-slate-400 leading-snug">
+              Catatan: Saat siklus auto-restart 10 jam berjalan, koneksi RTMP ke YouTube direset sebentar sehingga siaran dapat mengalami jeda sesaat dan penonton mungkin perlu memuat ulang.
+            </p>
+          </div>
+        )}
+
         {statusDetail && (
           <p className="text-xs text-slate-200 leading-relaxed">{statusDetail}</p>
         )}
 
         <p className="text-xs font-semibold text-emerald-400">
-          Stream Key tidak disimpan permanen.
+          Stream Key hanya disimpan terenkripsi di server saat LIVE aktif dan dihapus permanen saat STOP.
         </p>
       </div>
     </section>

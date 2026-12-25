@@ -1,3 +1,4 @@
+import { extractBearerToken, verifyFirebaseIdToken } from '../../../shared/firebaseAuthVerify';
 import {
   buildDriveFfmpegUrl,
   buildDriveUrls,
@@ -26,19 +27,24 @@ function sanitizeRelayStreamId(raw: unknown): string | null {
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
   try {
+    const token = extractBearerToken(context.request.headers.get('Authorization'));
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      return Response.json(
+        { error: 'Sesi login Firebase tidak valid. Silakan muat ulang atau masuk kembali.' },
+        { status: 401 }
+      );
+    }
+
     const body = (await context.request.json()) as {
       driveUrl?: unknown;
       streamKey?: unknown;
       qualityMode?: unknown;
-      sessionId?: unknown;
     };
     const driveUrl = typeof body?.driveUrl === 'string' ? body.driveUrl.trim() : '';
     const streamKey = typeof body?.streamKey === 'string' ? body.streamKey.trim() : '';
     const qualityPreset = getStreamQualityPreset(body?.qualityMode);
-    const sessionId =
-      typeof body?.sessionId === 'string' && body.sessionId.trim()
-        ? body.sessionId.trim().slice(0, 128)
-        : 'default';
+    const ownerUid = verified.uid;
 
     const fileId = extractDriveFileId(driveUrl);
     if (!fileId) {
@@ -78,12 +84,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            title: `AMAN LIVE YOUTUBE (${sessionId.slice(0, 12)})`,
+            title: `AMAN LIVE YOUTUBE (${ownerUid.slice(0, 12)})`,
             streamKey,
+            driveUrl,
             sourceType: 'url',
             sourceUrl,
             fileId,
-            sessionId,
+            ownerUid,
+            sessionId: ownerUid,
             autoDownload: true,
             replaceExisting: true,
             loop: true,
@@ -104,29 +112,22 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           signal: AbortSignal.timeout(20000),
         });
 
-        if (relayRes.status === 404) {
-          const legacyRes = await fetch(`${relayBase}/api/stream/start`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              driveUrl,
-              streamKey,
-              qualityMode: qualityPreset.mode,
-              sessionId,
-            }),
-            signal: AbortSignal.timeout(15000),
-          });
-          const legacyData = (await legacyRes.json().catch(() => ({}))) as Record<
-            string,
-            unknown
-          >;
-          return Response.json(legacyData, { status: legacyRes.status });
-        }
-
         const relayData = (await relayRes.json().catch(() => ({}))) as {
           ok?: boolean;
           error?: string;
-          stream?: { id?: string; startedAt?: string; status?: string };
+          stream?: {
+            id?: string;
+            startedAt?: string;
+            status?: string;
+            lifecycleStatus?: string;
+            sessionStartedAtMs?: number;
+            cycleStartedAtMs?: number;
+            nextRestartAtMs?: number | null;
+            remainingRestartSeconds?: number | null;
+            autoRestartEnabled?: boolean;
+            autoRestartIntervalMs?: number;
+            autoRestartCount?: number;
+          };
         };
 
         if (!relayRes.ok) {
@@ -151,20 +152,30 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         }
 
         const relayStreamId = sanitizeRelayStreamId(relayData?.stream?.id);
-        let streamStatus = relayData?.stream?.status || 'live';
+        let streamStatus = relayData?.stream?.status || 'preparing';
+        let lifecycleStatus = relayData?.stream?.lifecycleStatus || 'MEMULIHKAN SESI';
         let startMessage = `Siaran langsung (${qualityPreset.label}) dikirim ke server YouTube.`;
 
         if (relayStreamId) {
           await new Promise((resolve) => setTimeout(resolve, 1600));
           try {
-            const verifyRes = await fetch(`${relayBase}/api/streams`, {
-              method: 'GET',
-              headers,
-              signal: AbortSignal.timeout(5000),
-            });
+            const verifyRes = await fetch(
+              `${relayBase}/api/streams?ownerUid=${encodeURIComponent(ownerUid)}`,
+              {
+                method: 'GET',
+                headers,
+                signal: AbortSignal.timeout(5000),
+              }
+            );
             if (verifyRes.ok) {
               const verifyJson = (await verifyRes.json()) as {
-                streams?: Array<{ id?: string; status?: string; lastLog?: string; error?: string }>;
+                streams?: Array<{
+                  id?: string;
+                  status?: string;
+                  lifecycleStatus?: string;
+                  lastLog?: string;
+                  error?: string;
+                }>;
               };
               const matched = verifyJson.streams?.find((s) => s.id === relayStreamId);
               if (matched && matched.status === 'error') {
@@ -180,6 +191,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               }
               if (matched?.status === 'preparing' || matched?.status === 'connecting') {
                 streamStatus = matched.status;
+                lifecycleStatus = matched.lifecycleStatus || 'MEMULIHKAN SESI';
                 startMessage =
                   matched.lastLog ||
                   (matched.status === 'connecting'
@@ -187,6 +199,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                     : 'Mengunduh video Google Drive ke server agar siaran stabil tanpa putus...');
               } else if (matched?.status) {
                 streamStatus = matched.status;
+                lifecycleStatus = matched.lifecycleStatus || 'LIVE AKTIF';
               }
             }
           } catch {
@@ -199,6 +212,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           relayActive: true,
           relayStreamId,
           streamStatus,
+          lifecycleStatus,
+          sessionStartedAtMs: relayData?.stream?.sessionStartedAtMs || Date.now(),
+          cycleStartedAtMs: relayData?.stream?.cycleStartedAtMs || Date.now(),
+          nextRestartAtMs: relayData?.stream?.nextRestartAtMs ?? null,
+          remainingRestartSeconds: relayData?.stream?.remainingRestartSeconds ?? null,
+          autoRestartEnabled: relayData?.stream?.autoRestartEnabled ?? true,
+          autoRestartIntervalMs: relayData?.stream?.autoRestartIntervalMs ?? 36000000,
+          autoRestartCount: relayData?.stream?.autoRestartCount ?? 0,
           fileId,
           previewUrl,
           qualityMode: qualityPreset.mode,
@@ -212,6 +233,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       ok: true,
       relayActive: false,
       relayStreamId: null,
+      lifecycleStatus: 'LIVE AKTIF',
+      sessionStartedAtMs: Date.now(),
       fileId,
       previewUrl,
       startedAt: new Date().toISOString(),

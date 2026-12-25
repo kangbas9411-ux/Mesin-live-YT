@@ -41,11 +41,18 @@ const ENV_MAX_UPLOAD_KBPS = Number(process.env.MAX_UPLOAD_KBPS || 0);
 const MAX_CACHED_DRIVE_FILES = Number(process.env.MAX_CACHED_DRIVE_FILES || 5);
 const MIN_FREE_DISK_MB = Number(process.env.MIN_FREE_DISK_MB || 300);
 
+const DEFAULT_AUTO_RESTART_HOURS = Math.max(0.01, Number(process.env.AUTO_RESTART_INTERVAL_HOURS || 10));
+const ENV_AUTO_RESTART_SECONDS = Number(process.env.AUTO_RESTART_INTERVAL_SECONDS || 0);
+
 const VIDEOS_DIR = path.resolve(process.env.VIDEOS_DIR || path.join(__dirname, 'videos'));
 const LOGS_DIR = path.resolve(process.env.LOGS_DIR || path.join(__dirname, 'logs'));
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const SESSION_STORE_FILE = path.join(DATA_DIR, 'active-sessions.enc.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'relay-settings.json');
+const SESSION_KEY_FILE = path.join(DATA_DIR, '.session.key');
 const ALLOWED_VIDEO_EXT = new Set(['.mp4', '.mkv', '.mov', '.flv', '.ts', '.webm']);
 
-for (const dir of [VIDEOS_DIR, LOGS_DIR]) {
+for (const dir of [VIDEOS_DIR, LOGS_DIR, DATA_DIR]) {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -133,6 +140,168 @@ const upload = multer({
 /** Map stream aktif/riwayat terbaru: id -> entry */
 const activeStreams = new Map();
 let cachedUploadCheck = { kbps: null, testedAt: 0 };
+
+function sanitizeOwnerUid(raw) {
+  if (typeof raw !== 'string') return 'default';
+  const trimmed = raw.trim();
+  if (!trimmed || !/^[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) return 'default';
+  return trimmed;
+}
+
+function getSessionAesKey() {
+  const envSecret = (process.env.SESSION_ENCRYPTION_KEY || '').trim() || API_SECRET;
+  let secretMaterial = envSecret;
+  if (!secretMaterial) {
+    try {
+      if (fs.existsSync(SESSION_KEY_FILE)) {
+        secretMaterial = fs.readFileSync(SESSION_KEY_FILE, 'utf8').trim();
+      }
+      if (!secretMaterial) {
+        secretMaterial = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(SESSION_KEY_FILE, secretMaterial, { encoding: 'utf8', mode: 0o600 });
+      }
+    } catch {
+      secretMaterial = os.hostname() + ':' + __dirname;
+    }
+  }
+  return crypto.scryptSync(secretMaterial, 'amanlive-yt-session-salt-v1', 32);
+}
+
+const SESSION_AES_KEY = getSessionAesKey();
+
+function getDefaultRelaySettings() {
+  const defaultIntervalMs =
+    Number.isFinite(ENV_AUTO_RESTART_SECONDS) && ENV_AUTO_RESTART_SECONDS > 0
+      ? Math.max(15000, Math.round(ENV_AUTO_RESTART_SECONDS * 1000))
+      : Math.max(15000, Math.round(DEFAULT_AUTO_RESTART_HOURS * 3600 * 1000));
+  return {
+    autoRestartEnabled: true,
+    autoRestartIntervalMs: defaultIntervalMs,
+  };
+}
+
+function loadRelaySettings() {
+  const defaults = getDefaultRelaySettings();
+  try {
+    if (!fs.existsSync(SETTINGS_FILE)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    const envOverrides = Number.isFinite(ENV_AUTO_RESTART_SECONDS) && ENV_AUTO_RESTART_SECONDS > 0;
+    const intervalMs = envOverrides
+      ? defaults.autoRestartIntervalMs
+      : Number.isFinite(Number(raw.autoRestartIntervalMs)) && Number(raw.autoRestartIntervalMs) >= 15000
+      ? Math.min(7 * 24 * 3600 * 1000, Math.round(Number(raw.autoRestartIntervalMs)))
+      : defaults.autoRestartIntervalMs;
+    return {
+      autoRestartEnabled: typeof raw.autoRestartEnabled === 'boolean' ? raw.autoRestartEnabled : true,
+      autoRestartIntervalMs: intervalMs,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+let relaySettings = loadRelaySettings();
+
+function saveRelaySettings(nextSettings) {
+  relaySettings = {
+    autoRestartEnabled: Boolean(nextSettings.autoRestartEnabled),
+    autoRestartIntervalMs: Math.max(
+      15000,
+      Math.min(7 * 24 * 3600 * 1000, Math.round(Number(nextSettings.autoRestartIntervalMs) || 36000000))
+    ),
+  };
+  try {
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(relaySettings, null, 2), 'utf8');
+  } catch {}
+  return relaySettings;
+}
+
+function saveEncryptedSessionsToDisk() {
+  try {
+    const records = {};
+    for (const entry of activeStreams.values()) {
+      if (
+        !entry.manualStop &&
+        ['preparing', 'connecting', 'live'].includes(entry.status) &&
+        entry.cleanStreamKey
+      ) {
+        records[entry.ownerUid] = {
+          id: entry.id,
+          ownerUid: entry.ownerUid,
+          title: entry.title,
+          driveUrl: entry.driveUrl || '',
+          fileId: entry.fileId || null,
+          sourceType: entry.sourceType,
+          sourceUrl: entry.sourceUrl || '',
+          videoFile: entry.videoFile || '',
+          streamKey: entry.cleanStreamKey,
+          rtmpUrl: entry.rtmpCandidates?.[0] || DEFAULT_RTMP_URL,
+          qualityMode: entry.requestedMode || 'auto',
+          encoder: entry.encoder || DEFAULT_ENCODER,
+          resolution: entry.resolution,
+          fps: entry.fps,
+          videoBitrateKbps: entry.videoBitrateKbps,
+          audioBitrateKbps: entry.audioBitrateKbps,
+          loop: Boolean(entry.loop),
+          autoDownload: Boolean(entry.autoDownload),
+          sessionStartedAtMs: entry.sessionStartedAtMs || Date.now(),
+          cycleStartedAtMs: entry.cycleStartedAtMs || Date.now(),
+          nextRestartAtMs: entry.nextRestartAtMs || null,
+          autoRestartIntervalMs: entry.autoRestartIntervalMs || relaySettings.autoRestartIntervalMs,
+          autoRestartCount: entry.autoRestartCount || 0,
+          autoRestartState: entry.autoRestartState || 'idle',
+          lastRestartAtMs: entry.lastRestartAtMs || null,
+          lastRestartError: entry.lastRestartError || null,
+          updatedAtMs: Date.now(),
+        };
+      }
+    }
+
+    const plaintext = JSON.stringify({ updatedAt: new Date().toISOString(), sessions: records });
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', SESSION_AES_KEY, iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const envelope = JSON.stringify({
+      version: 1,
+      alg: 'aes-256-gcm',
+      iv: iv.toString('base64'),
+      tag: tag.toString('base64'),
+      ciphertext: encrypted.toString('base64'),
+    });
+
+    const tmpPath = SESSION_STORE_FILE + '.tmp';
+    fs.writeFileSync(tmpPath, envelope, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, SESSION_STORE_FILE);
+  } catch (err) {
+    writePersistentLog('[SESSION_STORE] Gagal menyimpan sesi terenkripsi: ' + (err?.message || err));
+  }
+}
+
+function loadEncryptedSessionsFromDisk() {
+  try {
+    if (!fs.existsSync(SESSION_STORE_FILE)) return {};
+    const raw = JSON.parse(fs.readFileSync(SESSION_STORE_FILE, 'utf8'));
+    if (!raw || raw.alg !== 'aes-256-gcm' || !raw.iv || !raw.tag || !raw.ciphertext) {
+      return {};
+    }
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      SESSION_AES_KEY,
+      Buffer.from(raw.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(raw.tag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(raw.ciphertext, 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+    const parsed = JSON.parse(decrypted);
+    return parsed && typeof parsed.sessions === 'object' && parsed.sessions ? parsed.sessions : {};
+  } catch (err) {
+    writePersistentLog('[SESSION_STORE] Gagal membaca sesi terenkripsi: ' + (err?.message || err));
+    return {};
+  }
+}
 
 function maskSecret(text, secrets) {
   let out = String(text || '');
@@ -1107,6 +1276,10 @@ function stopMonitorTimers(entry) {
     clearInterval(entry.watchdogTimer);
     entry.watchdogTimer = null;
   }
+  if (entry.autoRestartTimer) {
+    clearInterval(entry.autoRestartTimer);
+    entry.autoRestartTimer = null;
+  }
 }
 
 function stopFfmpegChildOnly(child) {
@@ -1156,8 +1329,11 @@ function stopFfmpegChildOnly(child) {
   });
 }
 
-async function stopStreamProcess(entry, reason = 'Dihentikan oleh pengguna.') {
+async function stopStreamProcess(entry, reason = 'Dihentikan oleh pengguna.', clearSecrets = true) {
   entry.manualStop = true;
+  entry.restartingSession = false;
+  entry.awaitingRestartConfirm = false;
+  entry.lifecycleStatus = 'STOP MANUAL';
   entry.youtubeConnection = 'Terputus';
   stopMonitorTimers(entry);
 
@@ -1173,14 +1349,22 @@ async function stopStreamProcess(entry, reason = 'Dihentikan oleh pengguna.') {
 
   await stopFfmpegChildOnly(entry.process);
   appendStreamLog(entry, reason, entry.secretsToMask);
+
+  if (clearSecrets) {
+    entry.cleanStreamKey = '';
+    entry.driveUrl = '';
+    entry.sourceUrl = '';
+    entry.secretsToMask = [];
+    saveEncryptedSessionsToDisk();
+  }
 }
 
 async function cleanupOrphanFfmpegOnWindows() {
   if (process.platform !== 'win32') return;
   const trackedPids = new Set(
     Array.from(activeStreams.values())
-      .filter((s) => s.status === 'live' || s.status === 'connecting')
-      .map((s) => s.process?.pid)
+      .filter((s) => s.process && s.process.exitCode === null)
+      .map((s) => s.process.pid)
       .filter(Boolean)
   );
   const allPids = await listWindowsFfmpegPids();
@@ -1214,11 +1398,28 @@ function parseProgressOutput(entry, chunkText) {
           entry.status = 'live';
           entry.liveStartedAtMs = Date.now();
           entry.youtubeConnection = 'Terhubung';
-          appendStreamLog(
-            entry,
-            `Koneksi RTMP YouTube terhubung dan frame mulai terkirim (${entry.activeRtmpBase}).`,
-            entry.secretsToMask
-          );
+          if (entry.awaitingRestartConfirm) {
+            entry.awaitingRestartConfirm = false;
+            entry.autoRestartCount = (entry.autoRestartCount || 0) + 1;
+            entry.lastRestartAtMs = Date.now();
+            entry.lastRestartError = null;
+            entry.autoRestartState = 'succeeded';
+            entry.lifecycleStatus = 'AUTO-RESTART BERHASIL';
+            entry.restartSuccessBannerUntilMs = Date.now() + 30000;
+            appendStreamLog(
+              entry,
+              `Auto-restart sesi berhasil (#${entry.autoRestartCount}). Siaran RTMP aktif kembali.`,
+              entry.secretsToMask
+            );
+          } else {
+            entry.lifecycleStatus = 'LIVE AKTIF';
+            appendStreamLog(
+              entry,
+              `Koneksi RTMP YouTube terhubung dan frame mulai terkirim (${entry.activeRtmpBase}).`,
+              entry.secretsToMask
+            );
+          }
+          saveEncryptedSessionsToDisk();
         }
       }
     } else if (key === 'fps') {
@@ -1362,8 +1563,132 @@ function startAdaptiveMonitor(entry) {
   }, 10000);
 }
 
+async function performScheduledAutoRestart(entry) {
+  if (entry.manualStop || entry.status === 'stopped' || entry.restartingSession) {
+    return;
+  }
+  entry.restartingSession = true;
+  entry.switchingProcess = true;
+  entry.autoRestartState = 'restarting';
+  entry.lifecycleStatus = 'PERSIAPAN AUTO-RESTART';
+
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
+
+  appendStreamLog(
+    entry,
+    'Batas waktu sesi tercapai: menghentikan FFmpeg lama sebelum memulai sesi auto-restart baru...',
+    entry.secretsToMask
+  );
+
+  try {
+    await stopFfmpegChildOnly(entry.process);
+    await cleanupOrphanFfmpegOnWindows();
+
+    if (entry.manualStop || entry.status === 'stopped') {
+      return;
+    }
+
+    entry.cycleStartedAtMs = Date.now();
+    entry.autoRestartIntervalMs = relaySettings.autoRestartIntervalMs;
+    entry.nextRestartAtMs = entry.cycleStartedAtMs + entry.autoRestartIntervalMs;
+    entry.reconnectAttempts = 0;
+    entry.awaitingRestartConfirm = true;
+    saveEncryptedSessionsToDisk();
+
+    const profile =
+      (entry.adaptiveLadder && entry.adaptiveLadder[entry.currentTierIdx]) || {
+        name: entry.activeTierName || '720p Adaptif Stabil',
+        targetMaxW: 1280,
+        targetMaxH: 720,
+        effectiveResolution: entry.resolution || '1280x720',
+        targetFps: entry.fps || 30,
+        targetBitrateKbps: entry.videoBitrateKbps || 2500,
+        targetMaxrateKbps: entry.videoBitrateKbps || 2500,
+        targetBufsizeKbps: (entry.videoBitrateKbps || 2500) * 2,
+        targetAudioKbps: entry.audioBitrateKbps || 128,
+        canCopyVideo: false,
+        canCopyAudio: false,
+        cpuPreset: 'superfast',
+        cpuThreads: 2,
+        x264Profile: 'main',
+      };
+
+    entry.switchingProcess = false;
+    await spawnFfmpegForEntry(
+      entry,
+      entry.resolvedSourceType,
+      entry.resolvedInputTarget,
+      profile
+    );
+  } catch (err) {
+    entry.awaitingRestartConfirm = false;
+    entry.autoRestartState = 'failed';
+    entry.lifecycleStatus = 'AUTO-RESTART GAGAL';
+    entry.lastRestartError = maskSecret(err?.message || 'Gagal melakukan auto-restart sesi.', entry.secretsToMask);
+    appendStreamLog(entry, 'Auto-restart gagal: ' + entry.lastRestartError, entry.secretsToMask);
+    saveEncryptedSessionsToDisk();
+  } finally {
+    entry.switchingProcess = false;
+    entry.restartingSession = false;
+  }
+}
+
+function startAutoRestartScheduler(entry) {
+  if (entry.autoRestartTimer) clearInterval(entry.autoRestartTimer);
+
+  entry.autoRestartTimer = setInterval(() => {
+    if (entry.manualStop || entry.status === 'stopped' || !relaySettings.autoRestartEnabled) {
+      return;
+    }
+
+    const now = Date.now();
+    if (!entry.cycleStartedAtMs) {
+      entry.cycleStartedAtMs = entry.sessionStartedAtMs || now;
+    }
+    entry.autoRestartIntervalMs = relaySettings.autoRestartIntervalMs;
+    if (!entry.nextRestartAtMs) {
+      entry.nextRestartAtMs = entry.cycleStartedAtMs + entry.autoRestartIntervalMs;
+    }
+
+    if (
+      entry.lifecycleStatus === 'AUTO-RESTART BERHASIL' &&
+      entry.restartSuccessBannerUntilMs &&
+      now >= entry.restartSuccessBannerUntilMs
+    ) {
+      entry.lifecycleStatus = 'LIVE AKTIF';
+      entry.restartSuccessBannerUntilMs = null;
+    }
+
+    if (entry.restartingSession || entry.switchingProcess) {
+      return;
+    }
+
+    const remainingMs = entry.nextRestartAtMs - now;
+    const prepLeadMs = Math.min(60000, Math.max(5000, Math.floor(entry.autoRestartIntervalMs * 0.15)));
+
+    if (remainingMs <= 0) {
+      void performScheduledAutoRestart(entry);
+    } else if (remainingMs <= prepLeadMs && entry.status === 'live') {
+      if (entry.lifecycleStatus !== 'PERSIAPAN AUTO-RESTART') {
+        entry.lifecycleStatus = 'PERSIAPAN AUTO-RESTART';
+        entry.autoRestartState = 'preparing';
+        appendStreamLog(
+          entry,
+          `Persiapan auto-restart sesi dalam ${Math.max(1, Math.ceil(remainingMs / 1000))} detik...`,
+          entry.secretsToMask
+        );
+        saveEncryptedSessionsToDisk();
+      }
+    }
+  }, 1000);
+  if (entry.autoRestartTimer.unref) entry.autoRestartTimer.unref();
+}
+
 async function switchStreamProfile(entry, nextTierIdx) {
-  if (entry.manualStop || entry.status === 'stopped') return;
+  if (entry.manualStop || entry.status === 'stopped' || entry.restartingSession) return;
   entry.currentTierIdx = nextTierIdx;
   entry.lastTierChangeAt = Date.now();
   entry.switchingProcess = true;
@@ -1517,6 +1842,13 @@ async function spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarge
       const nextEndpoint = entry.rtmpCandidates[entry.rtmpCandidateIdx];
       const nextProfile = entry.adaptiveLadder[entry.currentTierIdx];
       entry.status = 'connecting';
+      if (entry.awaitingRestartConfirm) {
+        entry.autoRestartState = 'failed';
+        entry.lifecycleStatus = 'AUTO-RESTART GAGAL';
+        entry.lastRestartError = diagnosis.message;
+      } else {
+        entry.lifecycleStatus = 'MEMULIHKAN SESI';
+      }
       entry.youtubeConnection = `Menyambung ulang (${attempt}/${maxRetries}) dalam ${delaySec}d...`;
 
       appendStreamLog(
@@ -1542,21 +1874,40 @@ async function spawnFfmpegForEntry(entry, resolvedSourceType, resolvedInputTarge
 
     stopMonitorTimers(entry);
     entry.status = code === 0 ? 'stopped' : 'error';
+    if (entry.awaitingRestartConfirm) {
+      entry.awaitingRestartConfirm = false;
+      entry.autoRestartState = 'failed';
+      entry.lifecycleStatus = 'AUTO-RESTART GAGAL';
+      entry.lastRestartError = entry.error;
+    }
     entry.youtubeConnection = 'Terputus';
     entry.endedAt = new Date().toISOString();
     appendStreamLog(entry, `Live dihentikan: ${entry.error} (kode: ${code})`, entry.secretsToMask);
+    if (code === 0) {
+      saveEncryptedSessionsToDisk();
+    }
   });
 
   startWatchdog(entry, child);
   startAdaptiveMonitor(entry);
+  startAutoRestartScheduler(entry);
 }
 
 function serializeStream(entry, systemStats = null) {
   const sys = systemStats || entry.lastSystemStats || null;
+  const now = Date.now();
+  const nextRestartAtMs = entry.nextRestartAtMs || null;
+  const remainingRestartSeconds =
+    nextRestartAtMs && ['preparing', 'connecting', 'live'].includes(entry.status) && !entry.manualStop
+      ? Math.max(0, Math.ceil((nextRestartAtMs - now) / 1000))
+      : null;
+
   return {
     id: entry.id,
+    ownerUid: entry.ownerUid || 'default',
     title: entry.title,
     status: entry.status,
+    lifecycleStatus: entry.lifecycleStatus || (entry.status === 'live' ? 'LIVE AKTIF' : 'MEMULIHKAN SESI'),
     youtubeConnection: entry.youtubeConnection || 'Menghubungkan',
     activeRtmpBase: entry.activeRtmpBase || null,
     activeTier: entry.activeTierName || null,
@@ -1572,6 +1923,18 @@ function serializeStream(entry, systemStats = null) {
     downloadProgress: entry.downloadProgress ?? null,
     reconnectAttempts: entry.reconnectAttempts || 0,
     startedAt: entry.startedAt,
+    sessionStartedAtMs: entry.sessionStartedAtMs || now,
+    cycleStartedAtMs: entry.cycleStartedAtMs || entry.sessionStartedAtMs || now,
+    nextRestartAtMs,
+    remainingRestartSeconds,
+    autoRestartEnabled: Boolean(relaySettings.autoRestartEnabled),
+    autoRestartIntervalMs: entry.autoRestartIntervalMs || relaySettings.autoRestartIntervalMs,
+    autoRestartCount: entry.autoRestartCount || 0,
+    autoRestartState: entry.autoRestartState || 'idle',
+    lastRestartAtMs: entry.lastRestartAtMs || null,
+    lastRestartError: entry.lastRestartError || null,
+    ffmpegRunning: Boolean(entry.process && entry.process.exitCode === null),
+    ffmpegPid: entry.process?.pid || null,
     endedAt: entry.endedAt || null,
     exitCode: entry.exitCode ?? null,
     error: entry.error || null,
@@ -1732,103 +2095,149 @@ app.delete('/api/videos/:name', requireAuth, (req, res) => {
   }
 });
 
-app.get('/api/streams', requireAuth, async (_req, res) => {
+app.get('/api/streams', requireAuth, async (req, res) => {
   const sys = await getSystemStats();
-  const list = Array.from(activeStreams.values()).map((entry) => serializeStream(entry, sys));
-  res.json({ ok: true, system: sys, streams: list });
+  const filterUid = req.query.ownerUid ? sanitizeOwnerUid(String(req.query.ownerUid)) : null;
+  const list = Array.from(activeStreams.values())
+    .filter((entry) => !filterUid || entry.ownerUid === filterUid)
+    .map((entry) => serializeStream(entry, sys));
+  res.json({ ok: true, system: sys, settings: relaySettings, streams: list });
 });
 
-app.post('/api/streams/start', requireAuth, async (req, res) => {
-  const ffmpeg = await checkFfmpegVersion();
-  if (!ffmpeg.available) {
-    return res.status(503).json({
-      ok: false,
-      error: 'FFmpeg belum ditemukan di Windows PATH. Pastikan ffmpeg.exe terpasang.',
+app.get('/api/streams/active', requireAuth, async (req, res) => {
+  const ownerUid = sanitizeOwnerUid(String(req.query.ownerUid || req.query.sessionId || ''));
+  if (!ownerUid || ownerUid === 'default') {
+    return res.status(400).json({ ok: false, error: 'ownerUid Firebase diperlukan untuk memulihkan sesi.' });
+  }
+
+  const sys = await getSystemStats();
+  const matched = Array.from(activeStreams.values()).find(
+    (entry) =>
+      entry.ownerUid === ownerUid &&
+      !entry.manualStop &&
+      ['preparing', 'connecting', 'live'].includes(entry.status) &&
+      Boolean(entry.cleanStreamKey)
+  );
+
+  if (!matched) {
+    return res.json({
+      ok: true,
+      found: false,
+      settings: relaySettings,
+      system: sys,
     });
   }
 
+  const serialized = serializeStream(matched, sys);
+  return res.json({
+    ok: true,
+    found: true,
+    settings: relaySettings,
+    session: {
+      ...serialized,
+      driveUrl: matched.driveUrl || '',
+      fileId: matched.fileId || null,
+      streamKey: matched.cleanStreamKey,
+    },
+  });
+});
+
+app.get('/api/streams/settings', requireAuth, (_req, res) => {
+  res.json({
+    ok: true,
+    settings: {
+      ...relaySettings,
+      autoRestartIntervalHours: Number((relaySettings.autoRestartIntervalMs / 3600000).toFixed(4)),
+      autoRestartIntervalSeconds: Math.round(relaySettings.autoRestartIntervalMs / 1000),
+    },
+  });
+});
+
+app.post('/api/streams/settings', requireAuth, (req, res) => {
   const {
-    title = 'Live YouTube KangBas',
-    streamKey,
-    rtmpUrl = DEFAULT_RTMP_URL,
-    sourceType = 'file',
-    videoFile,
-    sourceUrl,
-    fileId: rawFileId,
-    autoDownload = true,
-    replaceExisting = true,
-    loop = true,
-    qualityMode = 'auto',
-    encoder = DEFAULT_ENCODER,
-    resolution = DEFAULT_RESOLUTION,
-    fps = DEFAULT_FPS,
-    videoBitrateKbps = DEFAULT_VIDEO_BITRATE,
-    audioBitrateKbps = DEFAULT_AUDIO_BITRATE,
+    autoRestartEnabled,
+    autoRestartIntervalHours,
+    autoRestartIntervalSeconds,
+    autoRestartIntervalMs,
   } = req.body || {};
 
-  const cleanKey = String(streamKey || '').trim();
-  if (!cleanKey) {
-    return res.status(400).json({ ok: false, error: 'Stream Key YouTube wajib diisi.' });
-  }
-  if (!isValidYoutubeStreamKey(cleanKey)) {
-    return res.status(400).json({
-      ok: false,
-      error: 'Format Stream Key YouTube tidak valid (masukkan hanya kode Stream Key, bukan URL penuh dan tanpa spasi).',
-    });
-  }
-  if (!isValidRtmpBase(rtmpUrl)) {
-    return res.status(400).json({ ok: false, error: 'URL RTMP tidak valid (harus diawali rtmp:// atau rtmps://).' });
+  let nextMs = relaySettings.autoRestartIntervalMs;
+  if (Number.isFinite(Number(autoRestartIntervalMs)) && Number(autoRestartIntervalMs) >= 15000) {
+    nextMs = Math.round(Number(autoRestartIntervalMs));
+  } else if (Number.isFinite(Number(autoRestartIntervalSeconds)) && Number(autoRestartIntervalSeconds) >= 15) {
+    nextMs = Math.round(Number(autoRestartIntervalSeconds) * 1000);
+  } else if (Number.isFinite(Number(autoRestartIntervalHours)) && Number(autoRestartIntervalHours) > 0) {
+    nextMs = Math.round(Number(autoRestartIntervalHours) * 3600 * 1000);
   }
 
-  if (replaceExisting) {
-    for (const existing of activeStreams.values()) {
-      if (['preparing', 'connecting', 'live'].includes(existing.status)) {
-        await stopStreamProcess(existing, 'Menghentikan siaran sebelumnya untuk mencegah proses FFmpeg ganda.');
-      }
+  const saved = saveRelaySettings({
+    autoRestartEnabled: typeof autoRestartEnabled === 'boolean' ? autoRestartEnabled : relaySettings.autoRestartEnabled,
+    autoRestartIntervalMs: nextMs,
+  });
+
+  // Perbarui jadwal sesi aktif yang sedang berjalan sesuai pengaturan server terbaru
+  const now = Date.now();
+  for (const entry of activeStreams.values()) {
+    if (!entry.manualStop && ['preparing', 'connecting', 'live'].includes(entry.status)) {
+      entry.autoRestartIntervalMs = saved.autoRestartIntervalMs;
+      entry.nextRestartAtMs = (entry.cycleStartedAtMs || now) + saved.autoRestartIntervalMs;
+      saveEncryptedSessionsToDisk();
     }
-    await cleanupOrphanFfmpegOnWindows();
   }
 
-  const allowedEncoders = new Set(['libx264', 'h264_nvenc', 'h264_qsv', 'h264_amf']);
-  const safeEncoder = allowedEncoders.has(encoder) ? encoder : 'libx264';
-  const rtmpCandidates = buildRtmpCandidateBases(rtmpUrl);
-  const secretsToMask = [cleanKey, API_SECRET];
+  return res.json({
+    ok: true,
+    settings: {
+      ...saved,
+      autoRestartIntervalHours: Number((saved.autoRestartIntervalMs / 3600000).toFixed(4)),
+      autoRestartIntervalSeconds: Math.round(saved.autoRestartIntervalMs / 1000),
+    },
+  });
+});
 
-  let sourceLabel = '';
-  let localFilePath = null;
-  const safeRawFileId =
-    typeof rawFileId === 'string' && /^[a-zA-Z0-9_-]{10,120}$/.test(rawFileId.trim())
-      ? rawFileId.trim()
-      : null;
-  const detectedDriveId = safeRawFileId || (sourceUrl ? extractDriveFileIdFromUrl(sourceUrl) : null);
+function createRelayStreamEntry(params) {
+  const {
+    id,
+    ownerUid,
+    title,
+    cleanKey,
+    rtmpCandidates,
+    sourceType,
+    sourceLabel,
+    sourceUrl,
+    driveUrl,
+    fileId,
+    videoFile,
+    localFilePath,
+    secretsToMask,
+    requestedMode,
+    encoder,
+    resolution,
+    fps,
+    videoBitrateKbps,
+    audioBitrateKbps,
+    loop,
+    autoDownload,
+    sessionStartedAtMs,
+    cycleStartedAtMs,
+    autoRestartIntervalMs,
+    autoRestartCount,
+    autoRestartState,
+    lastRestartAtMs,
+    lastRestartError,
+    lifecycleStatus,
+  } = params;
 
-  if (sourceType === 'file') {
-    const safePath = resolveSafeVideoPath(videoFile);
-    if (!safePath || !fs.existsSync(safePath)) {
-      return res.status(404).json({
-        ok: false,
-        error: 'File video tidak ditemukan di folder videos/. Upload dulu atau salin ke ' + VIDEOS_DIR,
-      });
-    }
-    localFilePath = safePath;
-    sourceLabel = path.basename(safePath);
-  } else if (sourceType === 'url') {
-    if (!isValidHttpOrStreamUrl(sourceUrl)) {
-      return res.status(400).json({ ok: false, error: 'URL sumber video tidak valid.' });
-    }
-    sourceLabel = detectedDriveId ? `gdrive_${detectedDriveId}.mp4` : String(sourceUrl).trim();
-  } else if (sourceType === 'test') {
-    sourceLabel = 'Sinyal Uji (Test Pattern)';
-  } else {
-    return res.status(400).json({ ok: false, error: 'sourceType harus bernilai: file, url, atau test.' });
-  }
+  const startMs = sessionStartedAtMs || Date.now();
+  const cycleMs = cycleStartedAtMs || startMs;
+  const intervalMs = autoRestartIntervalMs || relaySettings.autoRestartIntervalMs;
 
-  const requestedMode = ['auto', '480p', '720p', '1080p'].includes(qualityMode) ? qualityMode : 'auto';
-  const streamId = 'str_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-  const entry = {
-    id: streamId,
-    title: String(title).slice(0, 80),
+  return {
+    id,
+    ownerUid,
+    title: String(title || 'Live YouTube KangBas').slice(0, 80),
     status: 'preparing',
+    lifecycleStatus: lifecycleStatus || 'MEMULIHKAN SESI',
     youtubeConnection: 'Memeriksa koneksi & video...',
     requestedMode,
     activeTierName: null,
@@ -1838,21 +2247,29 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     cleanStreamKey: cleanKey,
     sourceType,
     sourceLabel,
+    sourceUrl: sourceUrl || '',
+    driveUrl: driveUrl || '',
+    fileId: fileId || null,
+    videoFile: videoFile || '',
     localFilePath,
     secretsToMask,
-    resolution: String(resolution),
+    resolution: String(resolution || DEFAULT_RESOLUTION),
     fps: Number(fps) === 25 ? 25 : 30,
     videoBitrateKbps: Number(videoBitrateKbps) || DEFAULT_VIDEO_BITRATE,
     audioBitrateKbps: Number(audioBitrateKbps) || DEFAULT_AUDIO_BITRATE,
-    encoder: safeEncoder,
+    encoder: encoder || DEFAULT_ENCODER,
     loop: Boolean(loop),
+    autoDownload: Boolean(autoDownload),
     manualStop: false,
     switchingProcess: false,
+    restartingSession: false,
+    awaitingRestartConfirm: false,
     isSwitchingTier: false,
     reconnectAttempts: 0,
     reconnectTimer: null,
     adaptiveTimer: null,
     watchdogTimer: null,
+    autoRestartTimer: null,
     downloadStream: null,
     downloadProgress: null,
     slowStreak: 0,
@@ -1864,7 +2281,16 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     lastSystemStats: null,
     spawnedAtMs: null,
     liveStartedAtMs: null,
-    startedAt: new Date().toISOString(),
+    sessionStartedAtMs: startMs,
+    cycleStartedAtMs: cycleMs,
+    nextRestartAtMs: cycleMs + intervalMs,
+    autoRestartIntervalMs: intervalMs,
+    autoRestartCount: autoRestartCount || 0,
+    autoRestartState: autoRestartState || 'idle',
+    lastRestartAtMs: lastRestartAtMs || null,
+    lastRestartError: lastRestartError || null,
+    restartSuccessBannerUntilMs: null,
+    startedAt: new Date(startMs).toISOString(),
     endedAt: null,
     exitCode: null,
     error: null,
@@ -1887,18 +2313,22 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
     },
     logs: [],
   };
+}
 
-  activeStreams.set(streamId, entry);
-  const finishedKeys = Array.from(activeStreams.entries())
-    .filter(([, s]) => s.status === 'stopped' || s.status === 'error')
-    .map(([k]) => k);
-  while (finishedKeys.length > 10) {
-    const oldestKey = finishedKeys.shift();
-    if (oldestKey) activeStreams.delete(oldestKey);
-  }
+function launchEntryPipeline(entry, detectedDriveId) {
+  const {
+    sourceType,
+    localFilePath,
+    sourceUrl,
+    autoDownload,
+    requestedMode,
+    secretsToMask,
+  } = entry;
 
-  const prepareAndLaunch = async () => {
+  return (async () => {
     try {
+      startAutoRestartScheduler(entry);
+
       // 1. Uji koneksi RTMP/RTMPS ke YouTube terlebih dahulu sebelum unduh panjang atau spawn FFmpeg
       appendStreamLog(entry, 'Menguji konektivitas RTMP/RTMPS ke server ingest YouTube...', secretsToMask);
       const rtmpProbe = await selectReachableRtmpBase(entry.rtmpCandidates);
@@ -2027,9 +2457,149 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
         appendStreamLog(entry, 'Error persiapan stream: ' + entry.error, secretsToMask);
       }
     }
-  };
+  })();
+}
 
-  const prepPromise = prepareAndLaunch();
+app.post('/api/streams/start', requireAuth, async (req, res) => {
+  const ffmpeg = await checkFfmpegVersion();
+  if (!ffmpeg.available) {
+    return res.status(503).json({
+      ok: false,
+      error: 'FFmpeg belum ditemukan di Windows PATH. Pastikan ffmpeg.exe terpasang.',
+    });
+  }
+
+  const {
+    title = 'Live YouTube KangBas',
+    streamKey,
+    rtmpUrl = DEFAULT_RTMP_URL,
+    sourceType = 'file',
+    videoFile,
+    sourceUrl,
+    driveUrl = '',
+    fileId: rawFileId,
+    ownerUid: rawOwnerUid,
+    sessionId: rawSessionId,
+    autoDownload = true,
+    replaceExisting = true,
+    loop = true,
+    qualityMode = 'auto',
+    encoder = DEFAULT_ENCODER,
+    resolution = DEFAULT_RESOLUTION,
+    fps = DEFAULT_FPS,
+    videoBitrateKbps = DEFAULT_VIDEO_BITRATE,
+    audioBitrateKbps = DEFAULT_AUDIO_BITRATE,
+  } = req.body || {};
+
+  const ownerUid = sanitizeOwnerUid(rawOwnerUid || rawSessionId || 'default');
+  const cleanKey = String(streamKey || '').trim();
+  if (!cleanKey) {
+    return res.status(400).json({ ok: false, error: 'Stream Key YouTube wajib diisi.' });
+  }
+  if (!isValidYoutubeStreamKey(cleanKey)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Format Stream Key YouTube tidak valid (masukkan hanya kode Stream Key, bukan URL penuh dan tanpa spasi).',
+    });
+  }
+  if (!isValidRtmpBase(rtmpUrl)) {
+    return res.status(400).json({ ok: false, error: 'URL RTMP tidak valid (harus diawali rtmp:// atau rtmps://).' });
+  }
+
+  if (replaceExisting) {
+    for (const existing of activeStreams.values()) {
+      if (
+        existing.ownerUid === ownerUid &&
+        ['preparing', 'connecting', 'live'].includes(existing.status)
+      ) {
+        await stopStreamProcess(
+          existing,
+          'Menghentikan siaran sebelumnya milik akun yang sama untuk mencegah proses FFmpeg ganda.'
+        );
+      }
+    }
+    await cleanupOrphanFfmpegOnWindows();
+  }
+
+  const allowedEncoders = new Set(['libx264', 'h264_nvenc', 'h264_qsv', 'h264_amf']);
+  const safeEncoder = allowedEncoders.has(encoder) ? encoder : 'libx264';
+  const rtmpCandidates = buildRtmpCandidateBases(rtmpUrl);
+  const secretsToMask = [cleanKey, API_SECRET];
+
+  let sourceLabel = '';
+  let localFilePath = null;
+  const safeRawFileId =
+    typeof rawFileId === 'string' && /^[a-zA-Z0-9_-]{10,120}$/.test(rawFileId.trim())
+      ? rawFileId.trim()
+      : null;
+  const detectedDriveId = safeRawFileId || (sourceUrl ? extractDriveFileIdFromUrl(sourceUrl) : null);
+
+  if (sourceType === 'file') {
+    const safePath = resolveSafeVideoPath(videoFile);
+    if (!safePath || !fs.existsSync(safePath)) {
+      return res.status(404).json({
+        ok: false,
+        error: 'File video tidak ditemukan di folder videos/. Upload dulu atau salin ke ' + VIDEOS_DIR,
+      });
+    }
+    localFilePath = safePath;
+    sourceLabel = path.basename(safePath);
+  } else if (sourceType === 'url') {
+    if (!isValidHttpOrStreamUrl(sourceUrl)) {
+      return res.status(400).json({ ok: false, error: 'URL sumber video tidak valid.' });
+    }
+    sourceLabel = detectedDriveId ? `gdrive_${detectedDriveId}.mp4` : String(sourceUrl).trim();
+  } else if (sourceType === 'test') {
+    sourceLabel = 'Sinyal Uji (Test Pattern)';
+  } else {
+    return res.status(400).json({ ok: false, error: 'sourceType harus bernilai: file, url, atau test.' });
+  }
+
+  const requestedMode = ['auto', '480p', '720p', '1080p'].includes(qualityMode) ? qualityMode : 'auto';
+  const streamId = 'str_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  const nowMs = Date.now();
+  const entry = createRelayStreamEntry({
+    id: streamId,
+    ownerUid,
+    title,
+    cleanKey,
+    rtmpCandidates,
+    sourceType,
+    sourceLabel,
+    sourceUrl,
+    driveUrl: typeof driveUrl === 'string' ? driveUrl.trim().slice(0, 1000) : '',
+    fileId: detectedDriveId,
+    videoFile: typeof videoFile === 'string' ? videoFile : '',
+    localFilePath,
+    secretsToMask,
+    requestedMode,
+    encoder: safeEncoder,
+    resolution,
+    fps,
+    videoBitrateKbps,
+    audioBitrateKbps,
+    loop,
+    autoDownload,
+    sessionStartedAtMs: nowMs,
+    cycleStartedAtMs: nowMs,
+    autoRestartIntervalMs: relaySettings.autoRestartIntervalMs,
+    autoRestartCount: 0,
+    autoRestartState: 'idle',
+    lifecycleStatus: 'MEMULIHKAN SESI',
+  });
+
+  activeStreams.set(streamId, entry);
+  const finishedKeys = Array.from(activeStreams.entries())
+    .filter(([, s]) => s.status === 'stopped' || s.status === 'error')
+    .map(([k]) => k);
+  while (finishedKeys.length > 10) {
+    const oldestKey = finishedKeys.shift();
+    if (oldestKey) activeStreams.delete(oldestKey);
+  }
+
+  saveEncryptedSessionsToDisk();
+
+  const prepPromise = launchEntryPipeline(entry, detectedDriveId);
 
   await Promise.race([
     prepPromise,
@@ -2037,6 +2607,7 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
   ]);
 
   if (entry.status === 'error') {
+    saveEncryptedSessionsToDisk();
     return res.status(502).json({
       ok: false,
       error: entry.error || 'Gagal memulai live streaming.',
@@ -2048,21 +2619,29 @@ app.post('/api/streams/start', requireAuth, async (req, res) => {
 });
 
 app.post('/api/streams/stop', requireAuth, async (req, res) => {
-  const { id, all } = req.body || {};
+  const { id, all, ownerUid: rawOwnerUid } = req.body || {};
+  const targetOwnerUid = rawOwnerUid ? sanitizeOwnerUid(String(rawOwnerUid)) : null;
   const stoppedIds = [];
 
   for (const [streamId, entry] of activeStreams.entries()) {
-    const shouldStop = Boolean(all) || streamId === id;
-    if (shouldStop && ['preparing', 'connecting', 'live'].includes(entry.status)) {
-      await stopStreamProcess(entry, 'Dihentikan oleh pengguna.');
+    const matchesOwner = targetOwnerUid && targetOwnerUid !== 'default' && entry.ownerUid === targetOwnerUid;
+    const matchesId = Boolean(id) && streamId === id;
+    const shouldStop = Boolean(all) || matchesId || matchesOwner;
+    if (shouldStop && ['preparing', 'connecting', 'live', 'error'].includes(entry.status)) {
+      await stopStreamProcess(
+        entry,
+        'STOP MANUAL diterima: siaran dihentikan, jadwal auto-restart dibatalkan, dan Stream Key dihapus.',
+        true
+      );
       stoppedIds.push(streamId);
     }
   }
 
+  saveEncryptedSessionsToDisk();
   await cleanupOrphanFfmpegOnWindows();
   cleanupStalePartFiles();
 
-  return res.json({ ok: true, stoppedIds });
+  return res.json({ ok: true, stoppedIds, lifecycleStatus: 'STOP MANUAL' });
 });
 
 app.use((err, _req, res, _next) => {
@@ -2070,9 +2649,12 @@ app.use((err, _req, res, _next) => {
 });
 
 async function shutdownAll() {
+  // Saat proses server dimatikan OS/restart (bukan STOP manual), hentikan proses child FFmpeg dengan aman
+  // tanpa menghapus berkas sesi terenkripsi jika masih ada sesi aktif agar dapat dipulihkan saat server menyala lagi.
+  saveEncryptedSessionsToDisk();
   for (const entry of activeStreams.values()) {
     if (['preparing', 'connecting', 'live'].includes(entry.status)) {
-      await stopStreamProcess(entry, 'Server dimatikan.');
+      await stopStreamProcess(entry, 'Server relay dimatikan sementara.', false);
     }
   }
   process.exit(0);
@@ -2081,15 +2663,79 @@ async function shutdownAll() {
 process.on('SIGINT', shutdownAll);
 process.on('SIGTERM', shutdownAll);
 
+async function recoverPersistedSessionsOnBoot() {
+  const saved = loadEncryptedSessionsFromDisk();
+  const entries = Object.values(saved || {});
+  if (entries.length === 0) return;
+
+  for (const item of entries) {
+    if (!item || !item.streamKey || !item.ownerUid) continue;
+    const rtmpCandidates = buildRtmpCandidateBases(item.rtmpUrl || DEFAULT_RTMP_URL);
+    const secretsToMask = [item.streamKey, API_SECRET];
+    let localFilePath = null;
+    if (item.sourceType === 'file' && item.videoFile) {
+      localFilePath = resolveSafeVideoPath(item.videoFile);
+    }
+    const nowMs = Date.now();
+    const intervalMs = relaySettings.autoRestartIntervalMs;
+    const cycleStart =
+      item.cycleStartedAtMs && nowMs - item.cycleStartedAtMs < intervalMs
+        ? item.cycleStartedAtMs
+        : nowMs;
+
+    const recovered = createRelayStreamEntry({
+      id: item.id || 'str_' + Date.now() + '_rec',
+      ownerUid: sanitizeOwnerUid(item.ownerUid),
+      title: item.title || 'Live YouTube KangBas',
+      cleanKey: item.streamKey,
+      rtmpCandidates,
+      sourceType: item.sourceType || 'url',
+      sourceLabel: item.fileId ? `gdrive_${item.fileId}.mp4` : item.sourceUrl || item.videoFile || '',
+      sourceUrl: item.sourceUrl || '',
+      driveUrl: item.driveUrl || '',
+      fileId: item.fileId || null,
+      videoFile: item.videoFile || '',
+      localFilePath,
+      secretsToMask,
+      requestedMode: item.qualityMode || 'auto',
+      encoder: item.encoder || DEFAULT_ENCODER,
+      resolution: item.resolution || DEFAULT_RESOLUTION,
+      fps: item.fps || DEFAULT_FPS,
+      videoBitrateKbps: item.videoBitrateKbps || DEFAULT_VIDEO_BITRATE,
+      audioBitrateKbps: item.audioBitrateKbps || DEFAULT_AUDIO_BITRATE,
+      loop: item.loop !== false,
+      autoDownload: item.autoDownload !== false,
+      sessionStartedAtMs: item.sessionStartedAtMs || nowMs,
+      cycleStartedAtMs: cycleStart,
+      autoRestartIntervalMs: intervalMs,
+      autoRestartCount: item.autoRestartCount || 0,
+      autoRestartState: 'idle',
+      lastRestartAtMs: item.lastRestartAtMs || null,
+      lastRestartError: item.lastRestartError || null,
+      lifecycleStatus: 'MEMULIHKAN SESI',
+    });
+
+    activeStreams.set(recovered.id, recovered);
+    appendStreamLog(
+      recovered,
+      'Memulihkan sesi live aktif dari penyimpanan terenkripsi pasca server menyala ulang...',
+      secretsToMask
+    );
+    void launchEntryPipeline(recovered, item.fileId || null);
+  }
+}
+
 app.listen(PORT, '0.0.0.0', async () => {
   await cleanupOrphanFfmpegOnWindows();
+  await recoverPersistedSessionsOnBoot();
   console.log('');
   console.log('====================================================');
-  console.log('  KangBas Live Stream Server v4 (Stabil RTMP/RTMPS)');
+  console.log('  KangBas Live Stream Server v5 (Persistent + Auto-Restart 10j)');
   console.log('  URL Lokal   : http://localhost:' + PORT);
   console.log('  Web Utama   : https://kangbas.my.id');
   console.log('  Folder Video: ' + VIDEOS_DIR);
-  console.log('  Folder Log  : ' + LOGS_DIR);
+  console.log('  Folder Data : ' + DATA_DIR + ' (AES-256-GCM)');
+  console.log('  Auto-Restart: ' + Math.round(relaySettings.autoRestartIntervalMs / 1000) + ' detik');
   console.log('====================================================');
   console.log('');
 });
