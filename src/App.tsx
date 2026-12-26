@@ -1138,15 +1138,12 @@ export default function App() {
       setSessionStartedAtMs(null);
       setIsLive(false);
       setElapsedSeconds(0);
-      setDriveUrl('');
-      setStreamKey('');
-      setDriveResult(null);
       setMonitoring(null);
       setBackendWarning('');
       setLifecycleStatus(normalizeLifecycleStatus(data.lifecycleStatus) || 'STOP MANUAL');
       setStatusCode('BERHENTI');
       setStatusDetail(
-        data.message || 'Siaran dihentikan manual. Link Drive dan Stream Key telah dihapus.'
+        'Siaran dihentikan manual. Link Drive dan Stream Key tetap tampil selama Anda masih di halaman ini, dan akan terhapus otomatis saat keluar atau membuka ulang aplikasi.'
       );
       if (firebaseUser?.uid) {
         await clearActiveLiveSession(firebaseUser.uid);
@@ -1154,7 +1151,7 @@ export default function App() {
       if (!isTrialExempt && firebaseUser) {
         await syncTrialProgress(trialSecondsRef.current, false);
       }
-      notify('Siaran dihentikan & data sesi dibersihkan.');
+      notify('Siaran dihentikan. Form tetap tersimpan sementara di halaman ini.');
     } catch {
       const errMsg =
         'Gagal menghubungi server relay untuk STOP. Periksa koneksi Anda lalu tekan STOP lagi.';
